@@ -220,7 +220,7 @@ const TEXT_START: f32 = 108.0;
 
 fn divider(painter: &egui::Painter, row: egui::Rect) {
     painter.hline(
-        (row.left() + INSET)..=(row.right() - INSET).max(row.left() + INSET),
+        row.x_range(),
         row.bottom(),
         egui::Stroke::new(1.0_f32, d::LINE.gamma_multiply(0.60)),
     );
