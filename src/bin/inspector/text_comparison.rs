@@ -124,46 +124,104 @@ pub fn show(ui: &mut egui::Ui, asset: &Asset, locales: &OriginalLocales, selecte
     let Some(id) = id(asset) else { return };
     let mut languages: Vec<_> = locales.available().collect();
     languages.sort_by_key(|&locale| (Some(locale) != selected, locale != Locale::En, locale));
-    let text_width = (ui.available_width() - 89.0).max(100.0);
-    egui::Grid::new(("translations", id))
-        .num_columns(2)
-        .min_col_width(72.0)
-        .min_row_height(30.0)
-        .spacing(egui::vec2(16.0, 6.0))
-        .with_row_color(|row, _| match row {
-            0 => Some(d::CARD),
-            even if even % 2 == 0 => Some(d::PANEL),
-            _ => None,
-        })
-        .show(ui, |ui| {
-            ui.strong("Sprache");
-            ui.strong("Übersetzung");
-            ui.end_row();
-            for locale in languages {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(72.0, 20.0),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        flag::show(ui, locale);
-                    },
-                );
-                ui.vertical(|ui| {
-                    ui.set_width(text_width);
-                    if let Some(value) = locales.resolve_id(locale, id) {
-                        let text: String = value
-                            .text
-                            .chars()
-                            .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
-                            .collect();
-                        ui.add(egui::Label::new(text).wrap().selectable(true));
-                        if value.english_fallback {
-                            d::small(ui, "Englischer Ersatz", d::AMBER);
-                        }
-                    } else {
-                        ui.label("-").on_hover_text("Keine Fassung verfügbar");
-                    }
-                });
-                ui.end_row();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        let text_width = (width - TEXT_START - INSET).max(1.0);
+        let (header, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::hover());
+        ui.painter().rect_filled(
+            header,
+            egui::CornerRadius {
+                nw: 7,
+                ne: 7,
+                sw: 0,
+                se: 0,
+            },
+            d::PANEL,
+        );
+        for (x, heading) in [(INSET, "Sprache"), (TEXT_START, "Übersetzung")] {
+            ui.painter().text(
+                egui::pos2(header.left() + x, header.center().y),
+                egui::Align2::LEFT_CENTER,
+                heading,
+                egui::FontId::proportional(13.0),
+                d::MUTED,
+            );
+        }
+        divider(ui.painter(), header);
+        for locale in languages {
+            let value = locales.resolve_id(locale, id);
+            let text: String = value
+                .map_or("-", |v| v.text)
+                .chars()
+                .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
+                .collect();
+            let fallback = value.is_some_and(|v| v.english_fallback);
+            let text_height = ui
+                .painter()
+                .layout(
+                    text.clone(),
+                    egui::FontId::proportional(15.0),
+                    d::TEXT,
+                    text_width,
+                )
+                .size()
+                .y;
+            let block_height = text_height + if fallback { 18.0 } else { 0.0 };
+            let (row, _) = ui.allocate_exact_size(
+                egui::vec2(width, (block_height + 22.0).max(44.0)),
+                egui::Sense::hover(),
+            );
+            divider(ui.painter(), row);
+            let flag_rect = egui::Rect::from_min_size(
+                row.left_center() + egui::vec2(INSET, -8.5),
+                egui::vec2(26.0, 17.0),
+            );
+            flag::paint(ui.painter(), flag_rect, Some(locale));
+            ui.interact(
+                flag_rect,
+                ui.id().with(locale.label()),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(locale.label());
+            let content = egui::Rect::from_min_size(
+                egui::pos2(row.left() + TEXT_START, row.center().y - block_height / 2.0),
+                egui::vec2(text_width, block_height),
+            );
+            let mut cell = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(locale.label())
+                    .max_rect(content)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            cell.set_width(text_width);
+            cell.spacing_mut().item_spacing.y = 3.0;
+            let response = cell.add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .size(15.0)
+                        .color(if value.is_some() { d::TEXT } else { d::MUTED }),
+                )
+                .wrap()
+                .selectable(true),
+            );
+            if value.is_none() {
+                response.on_hover_text("Keine Fassung verfügbar");
             }
-        });
+            if fallback {
+                d::small(&mut cell, "Englischer Ersatz", d::AMBER);
+            }
+        }
+    });
+}
+
+const INSET: f32 = 16.0;
+const TEXT_START: f32 = 108.0;
+
+fn divider(painter: &egui::Painter, row: egui::Rect) {
+    painter.hline(
+        (row.left() + INSET)..=(row.right() - INSET).max(row.left() + INSET),
+        row.bottom(),
+        egui::Stroke::new(1.0_f32, d::LINE.gamma_multiply(0.60)),
+    );
 }

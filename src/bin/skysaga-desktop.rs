@@ -862,11 +862,18 @@ impl Inspector {
                 d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2);
                 d::small(ui, d::source(a.source.kind), d::MUTED);
             });
-            ui.label(RichText::new(&l.titles[index]).size(28.0).strong());
-            d::small(ui, &a.key, d::MUTED);
+            if a.kind == K::TextEntry {
+                ui.add(egui::Label::new(RichText::new(&l.titles[index]).monospace().size(21.0).strong()).wrap().selectable(true));
+                d::small(ui, format!("0x{}", a.key), d::MUTED);
+            } else {
+                ui.label(RichText::new(&l.titles[index]).size(28.0).strong());
+                d::small(ui, &a.key, d::MUTED);
+            }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
-                ui.selectable_value(&mut self.tab, Tab::Links, format!("Verknüpfungen ({})", a.references.len()));
+                if a.kind != K::TextEntry {
+                    ui.selectable_value(&mut self.tab, Tab::Links, format!("Verknüpfungen ({})", a.references.len()));
+                }
                 ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
             });
             ui.separator();
