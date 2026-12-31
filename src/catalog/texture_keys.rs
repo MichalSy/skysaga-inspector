@@ -1,0 +1,151 @@
+//! Eindeutige, lesende Zuordnung von Textur-Namen über nichtkryptografische Spiel-IDs.
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+/// Reflektiertes CRC-64/ECMA-Polynom, Init/XOR-Out null, kleingeschriebenes UTF-8.
+fn texture_id(name: &str) -> u64 {
+    let mut value = 0_u64;
+    for b in name.to_lowercase().bytes() {
+        value ^= u64::from(b);
+        for _ in 0..8 {
+            value = (value >> 1)
+                ^ if value & 1 == 1 {
+                    0xc96c_5795_d787_0f42
+                } else {
+                    0
+                };
+        }
+    }
+    value
+}
+
+pub(super) fn apply(assets: &mut [Asset]) {
+    let mut ids = HashMap::<u64, Option<usize>>::new();
+    let mut candidates = HashSet::<String>::new();
+    let mut icons = Vec::new();
+    for (i, asset) in assets.iter().enumerate() {
+        if asset.kind == AssetKind::BpcTexture {
+            if let Some(id) = asset
+                .data
+                .as_ref()
+                .and_then(|v| v.get("resource_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            {
+                ids.entry(id).and_modify(|v| *v = None).or_insert(Some(i));
+            }
+        } else if matches!(asset.kind, AssetKind::Item | AssetKind::Resource)
+            && asset.source.kind == SourceKind::ReferenceBundle
+            && asset.key.len() <= 256
+        {
+            let keys = ["t_drop_", "t_tool_", "t_devi_", "t_"]
+                .map(|namespace| format!("{namespace}{}_icon", asset.key));
+            candidates.extend(keys.iter().cloned());
+            icons.push((i, keys));
+        }
+        if asset.source.kind != SourceKind::Original
+            && let Some(data) = &asset.data
+        {
+            collect(data, &mut candidates);
+        }
+    }
+    let mut names = HashMap::<usize, Option<String>>::new();
+    for key in candidates {
+        let Some(Some(i)) = ids.get(&texture_id(&key)).copied() else {
+            continue;
+        };
+        names
+            .entry(i)
+            .and_modify(|known| match known {
+                Some(value) if value.eq_ignore_ascii_case(&key) => {
+                    if key < *value {
+                        *value = key.clone();
+                    }
+                }
+                _ => *known = None,
+            })
+            .or_insert(Some(key));
+    }
+    for (i, key) in names {
+        let (Some(key), Some(data)) = (key, assets[i].data.as_mut().and_then(Value::as_object_mut))
+        else {
+            continue;
+        };
+        if data.get("name").and_then(Value::as_str).is_some() {
+            continue;
+        }
+        data.insert("name".into(), Value::String(key.clone()));
+        data.insert("name_origin".into(), Value::String("resource_id".into()));
+        assets[i].name = key.clone();
+        assets[i].key = key;
+    }
+    for (i, keys) in icons {
+        let mut matches = keys.iter().filter_map(|key| {
+            let Some(Some(j)) = ids.get(&texture_id(key)).copied() else {
+                return None;
+            };
+            assets[j].key.eq_ignore_ascii_case(key).then_some(j)
+        });
+        let Some(j) = matches.next() else { continue };
+        if matches.next().is_some() {
+            continue;
+        }
+        let target_key = assets[j].key.clone();
+        let target_id = assets[j].id.clone();
+        let source = assets[i].source.clone();
+        assets[i].references.push(Reference {
+            pointer: "/image/icon".into(),
+            source,
+            target_kind: AssetKind::BpcTexture,
+            target_key,
+            status: ReferenceStatus::Resolved,
+            target_ids: vec![target_id],
+        });
+    }
+    let keys: HashMap<_, _> = ids
+        .values()
+        .flatten()
+        .map(|&i| (assets[i].id.clone(), assets[i].key.clone()))
+        .collect();
+    for a in assets.iter_mut().filter(|a| a.kind == AssetKind::UiLayout) {
+        for r in &mut a.references {
+            if let [id] = r.target_ids.as_slice()
+                && let Some(key) = keys.get(id)
+            {
+                r.target_key = key.clone();
+            }
+        }
+    }
+}
+
+fn collect(data: &Value, names: &mut HashSet<String>) {
+    if names.len() >= 100_000 {
+        return;
+    }
+    match data {
+        Value::String(s)
+            if s.len() <= 256
+                && (s.starts_with("t_") || s.starts_with("T_"))
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            names.insert(s.clone());
+        }
+        Value::Array(values) => values.iter().for_each(|v| collect(v, names)),
+        Value::Object(object) => object.values().for_each(|v| collect(v, names)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn texture_names_match_independent_manifest_ids() {
+        assert_eq!(texture_id("t_drop_Metal_Ore_icon_mask"), 0x4a8ca68a8b5aeee4);
+        assert_eq!(
+            texture_id("t_drop_Catalyst_Leather_Weapon_icon"),
+            0xd7efad1f249ad120
+        );
+    }
+}

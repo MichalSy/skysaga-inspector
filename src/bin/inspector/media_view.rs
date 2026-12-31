@@ -12,6 +12,10 @@ pub fn show(ui: &mut egui::Ui, asset: &Asset) {
         AssetKind::Model => model(ui, data),
         AssetKind::Animation => animation(ui, data),
         AssetKind::UiStyle => style(ui, data),
+        AssetKind::UiLayout => {
+            ui.label(format!("{} zugeordnete Bilder", asset.references.len()));
+            d::small(ui, "Layoutdaten, keine Bildschirmvorschau", d::MUTED);
+        }
         AssetKind::AudioBank | AssetKind::AudioEvent => sound(ui, asset.kind, data),
         _ => {}
     }

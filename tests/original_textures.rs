@@ -20,6 +20,58 @@ fn original_textures_are_discovered_named_and_decoded() {
         .find(|a| a.name == "t_drop_CrystalGem_icon_mask")
         .unwrap();
     assert!(mask.source.path.ends_with("ResBank_0015.bpc"));
+    assert_eq!(mask.key, "t_drop_CrystalGem_icon_mask");
+    let mut id_only = 0;
+    for texture in &textures {
+        if texture.data.as_ref().unwrap()["name"].is_null() {
+            let id = texture.data.as_ref().unwrap()["resource_id"]
+                .as_str()
+                .unwrap();
+            assert_eq!(texture.key, format!("0x{id}"));
+            assert_eq!(texture.name, texture.key);
+            id_only += 1;
+        }
+    }
+    assert!(id_only > 0);
+    let layouts: Vec<_> = catalog
+        .assets
+        .iter()
+        .filter(|a| a.kind == AssetKind::UiLayout)
+        .collect();
+    assert_eq!(layouts.len(), 214);
+    let inventory = layouts
+        .iter()
+        .find(|a| a.name == "ui_vault_mmo_v3")
+        .unwrap();
+    assert!(!inventory.references.is_empty());
+    for linked in &inventory.references {
+        assert_eq!(linked.target_kind, AssetKind::BpcTexture);
+        assert!(linked.pointer.contains("/iVAL/"));
+        let target = textures
+            .iter()
+            .find(|a| linked.target_ids.as_slice() == [a.id.as_str()])
+            .unwrap();
+        assert!(
+            target.data.as_ref().unwrap()["ui_layouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "ui_vault_mmo_v3")
+        );
+    }
+    let ui_images = textures
+        .iter()
+        .filter(|a| {
+            a.data
+                .as_ref()
+                .is_some_and(|d| d.get("ui_layouts").is_some())
+        })
+        .count();
+    assert!(ui_images > 500);
+    println!(
+        "{} UI-Layouts und {ui_images} eindeutig zugeordnete UI-Bilder",
+        layouts.len()
+    );
     let picks = [
         ("ResBank_0000.bpc", 0, 640, 360, 1),
         ("ResBank_0000.bpc", 4, 256, 256, 19),

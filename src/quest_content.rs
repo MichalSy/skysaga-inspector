@@ -67,6 +67,7 @@ pub struct QuestContent {
     pub lore: Option<String>,
     pub lore_key: Option<String>,
     pub objective_resource: Option<(String, String)>,
+    pub required_item: Option<RequiredItem>,
     pub english_fallback: bool,
     /// Index im Referenzdatensatz, keine Protokoll-ID.
     pub index: Option<u64>,
@@ -80,6 +81,15 @@ pub struct QuestContent {
     pub rewards: Vec<RewardContent>,
     /// Die Traversierung hat eine Grenze oder einen Zyklus erreicht.
     pub rewards_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequiredItem {
+    pub name: String,
+    pub key: String,
+    pub target_id: Option<String>,
+    pub count: Option<u64>,
+    pub material: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +118,9 @@ pub struct RewardContent {
     pub target_id: Option<String>,
     /// Anzeigename für aufgelöste Ressourcen, ggf. deren technische ID.
     pub name: Option<String>,
+    /// Menge aus einem einzelnen Beutelisteneintrag, keine Auszahlungsgarantie.
+    pub quantity: Option<u64>,
+    pub boosted: bool,
     /// Kette der technischen Ziel-IDs ab der Quest, inklusive dieses Eintrags.
     pub path: Vec<String>,
 }
@@ -180,25 +193,61 @@ impl<'a> QuestContentIndex<'a> {
                 SourceKind::Original | SourceKind::LocalMedia => return None,
             };
         let mut english_fallback = false;
-        let objective_resource = asset
-            .references
-            .iter()
-            .find(|r| {
-                matches!(r.target_kind, AssetKind::Item | AssetKind::Resource)
-                    && ["/CraftParams/", "/PossessParams/", "/EquipParams/"]
-                        .iter()
-                        .any(|prefix| r.pointer.contains(prefix))
-            })
-            .map(|r| {
-                let display = self
-                    .item_name(&r.target_key)
-                    .map(|(_, text, fallback)| {
-                        english_fallback |= fallback;
-                        text
-                    })
-                    .unwrap_or_else(|| r.target_key.replace('_', " "));
-                (r.target_key.clone(), display)
+        let required_item = bundle_item_pointer(data).and_then(|pointer| {
+            let quest_pointer = asset.source.pointer.as_deref()?;
+            let target_key = field(data, pointer)?;
+            let edge = asset.references.iter().find(|r| {
+                r.pointer.strip_prefix(quest_pointer) == Some(pointer)
+                    && r.target_key == target_key
+                    && matches!(r.target_kind, AssetKind::Item | AssetKind::Resource)
             });
+            let display = self
+                .item_name(&target_key)
+                .map(|(_, text, fallback)| {
+                    english_fallback |= fallback;
+                    text
+                })
+                .unwrap_or_else(|| target_key.clone());
+            let material = pointer
+                .split('/')
+                .nth(1)
+                .filter(|param| {
+                    data.pointer(&format!("/{param}/MaterialsMustMatch"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+                .and_then(|_| pointer.strip_suffix("/Resource"))
+                .and_then(|p| data.pointer(&format!("{p}/Materials/Primary/MaterialOrDefault")))
+                .and_then(|m| {
+                    if m.get("Type").and_then(Value::as_str) != Some("Specific") {
+                        return None;
+                    }
+                    let key = m
+                        .get("Material")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())?;
+                    let Some((text, fallback)) = self.translate(&format!("MATERIAL_NAME_{key}"))
+                    else {
+                        return Some(key.to_owned());
+                    };
+                    english_fallback |= fallback;
+                    Some(render_template(&text, None, None, None, |nested| {
+                        let (value, fallback) = self.translate(nested)?;
+                        english_fallback |= fallback;
+                        Some(value)
+                    }))
+                });
+            Some(RequiredItem {
+                key: target_key,
+                name: display,
+                target_id: edge.and_then(|e| self.target(e).1).map(|a| a.id.clone()),
+                count: required.filter(|n| *n > 0),
+                material,
+            })
+        });
+        let objective_resource = required_item
+            .as_ref()
+            .map(|item| (item.key.clone(), item.name.clone()));
         let resource = objective_resource
             .as_ref()
             .map(|(_, display)| display.as_str());
@@ -242,6 +291,7 @@ impl<'a> QuestContentIndex<'a> {
             lore,
             lore_key,
             objective_resource,
+            required_item,
             english_fallback,
             index: data["Index"].as_u64(),
             job: field(data, "/Job"),
@@ -375,6 +425,43 @@ impl<'a> QuestContentIndex<'a> {
             _ => (Missing, None),
         }
     }
+}
+
+/// Expliziter, aktivierter Itemfilter einer Questaktion. Mengen anderer Felder sind keine Questziele.
+pub(crate) fn bundle_item_pointer(data: &Value) -> Option<&'static str> {
+    let (flag, resource) = match data.get("ActionName")?.as_str()? {
+        "Possess" => (
+            "/PossessParams/ItemSpec/TestForItem",
+            "/PossessParams/ItemSpec/ItemSpec/ItemSpec/Resource",
+        ),
+        "Craft" => (
+            "/CraftParams/ItemSpecFilter/TestForItem",
+            "/CraftParams/ItemSpecFilter/ItemSpec/ItemSpec/Resource",
+        ),
+        "Equip" => (
+            "/EquipParams/ItemSpecFilter/TestForItem",
+            "/EquipParams/ItemSpecFilter/ItemSpec/ItemSpec/Resource",
+        ),
+        "Harvest" => (
+            "/HarvestParams/ItemSpec/TestForItem",
+            "/HarvestParams/ItemSpec/ItemSpec/ItemSpec/Resource",
+        ),
+        "BuyItem" => (
+            "/BuyItemParams/ItemSpec/TestForItem",
+            "/BuyItemParams/ItemSpec/ItemSpec/ItemSpec/Resource",
+        ),
+        "SellItem" => (
+            "/SellItemParams/ItemSpec/TestForItem",
+            "/SellItemParams/ItemSpec/ItemSpec/ItemSpec/Resource",
+        ),
+        _ => return None,
+    };
+    let specific = flag
+        .strip_suffix("/TestForItem")
+        .map(|p| format!("{p}/SpecificItem"))?;
+    (data.pointer(flag).and_then(Value::as_bool) == Some(true)
+        && data.pointer(&specific).and_then(Value::as_bool) == Some(true))
+    .then_some(resource)
 }
 
 pub fn resource_text_keys(resource: &str, field: &str) -> [String; 2] {
@@ -553,6 +640,7 @@ impl<'a> RewardWalk<'_, 'a> {
             }
             path.push(&edge.target_key);
             let (status, target) = self.index.target(edge);
+            let (quantity, boosted) = loot_stack(asset, edge);
             self.rewards.push(RewardContent {
                 key: edge.target_key.clone(),
                 kind: edge.target_kind,
@@ -561,6 +649,8 @@ impl<'a> RewardWalk<'_, 'a> {
                 name: target
                     .and_then(|asset| self.index.item(asset))
                     .map(|item| item.name),
+                quantity,
+                boosted,
                 path: path.iter().map(|key| (*key).to_owned()).collect(),
             });
             if let Some(target) = target {
@@ -575,6 +665,42 @@ impl<'a> RewardWalk<'_, 'a> {
             path.pop();
         }
     }
+}
+
+fn loot_stack(asset: &Asset, edge: &Reference) -> (Option<u64>, bool) {
+    if asset.kind != AssetKind::LootList
+        || !matches!(edge.target_kind, AssetKind::Item | AssetKind::Resource)
+    {
+        return (None, false);
+    }
+    let field = edge
+        .pointer
+        .strip_prefix(asset.source.pointer.as_deref().unwrap_or_default())
+        .unwrap_or_default();
+    let Some((row, suffix)) = field
+        .strip_prefix("/Entries/")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return (None, false);
+    };
+    let Ok(index) = row.parse::<usize>() else {
+        return (None, false);
+    };
+    let (key, boosted) = match suffix {
+        "ItemSpec/Resource" => ("Quantity", false),
+        "BoostedItemSpec/ItemSpec/Resource" => ("BoostedQuantity", true),
+        _ => return (None, false),
+    };
+    let quantity = asset
+        .data
+        .as_ref()
+        .and_then(|data| data.get("Entries"))
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.get(index))
+        .and_then(|row| row.get(key))
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0);
+    (quantity, boosted)
 }
 
 fn reward_edge(asset: &Asset, edge: &Reference) -> bool {
@@ -598,6 +724,36 @@ mod tests {
     use super::*;
     use crate::{AssetStatus, Provenance};
     use serde_json::json;
+
+    #[test]
+    fn specific_quest_filters_and_boosted_loot_preserve_each_source_quantity() {
+        let filters = |specific| json!({"ActionName":"Possess","PossessParams":{"ItemSpec":{"TestForItem":true,"SpecificItem":specific}}});
+        assert!(bundle_item_pointer(&filters(false)).is_none());
+        assert!(bundle_item_pointer(&filters(true)).is_some());
+        let mut list = asset(
+            "sample",
+            AssetKind::LootList,
+            json!({"Entries":[{"Quantity":5,"BoostedQuantity":10}]}),
+        );
+        edge(
+            &mut list,
+            "/Entries/0/ItemSpec/Resource",
+            "fixture",
+            AssetKind::Item,
+            ReferenceStatus::Missing,
+        );
+        edge(
+            &mut list,
+            "/Entries/0/BoostedItemSpec/ItemSpec/Resource",
+            "fixture",
+            AssetKind::Item,
+            ReferenceStatus::Missing,
+        );
+        assert_eq!(loot_stack(&list, &list.references[0]), (Some(5), false));
+        assert_eq!(loot_stack(&list, &list.references[1]), (Some(10), true));
+        list.data = Some(json!({"Entries":[{"Quantity":5}]}));
+        assert_eq!(loot_stack(&list, &list.references[1]), (None, true));
+    }
 
     #[test]
     fn resolves_nested_text_keys_and_stops_cycles() {

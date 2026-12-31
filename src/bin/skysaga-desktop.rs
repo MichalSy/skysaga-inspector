@@ -2,6 +2,8 @@
 mod audio;
 #[path = "inspector/design.rs"]
 mod design;
+#[path = "inspector/image_library.rs"]
+mod image_library;
 #[path = "inspector/media_view.rs"]
 mod media_view;
 #[path = "inspector/original_text.rs"]
@@ -85,7 +87,7 @@ impl Group {
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image || asset.kind == K::BpcTexture,
             Self::Models => matches!(asset.kind, K::Model | K::Animation),
-            Self::Interface => asset.kind == K::UiStyle,
+            Self::Interface => matches!(asset.kind, K::UiStyle | K::UiLayout),
             Self::Sounds => wav || matches!(asset.kind, K::AudioBank | K::AudioEvent),
         }
     }
@@ -236,6 +238,17 @@ fn media_collection(catalog: &mut Catalog, root: &Path) {
 }
 
 impl Library {
+    fn item_icon(&self, asset: &Asset) -> Option<usize> {
+        let link = asset
+            .references
+            .iter()
+            .find(|r| r.target_kind == K::BpcTexture && r.pointer == "/image/icon")?;
+        let [id] = link.target_ids.as_slice() else {
+            return None;
+        };
+        self.by_id.get(id).copied()
+    }
+
     fn open(paths: Paths) -> Result<Self, String> {
         let mut catalog = build_catalog(Path::new(paths.original.trim()), paths.reference())
             .map_err(|e| e.to_string())?;
@@ -346,7 +359,7 @@ impl Library {
                 ),
                 None => (a.name.as_str(), "", ""),
             };
-            let title = if a.kind == K::TextEntry {
+            let title = if matches!(a.kind, K::TextEntry | K::BpcTexture | K::UiLayout) {
                 a.name.clone()
             } else if caption == a.name {
                 d::title(caption, a.kind)
@@ -389,6 +402,8 @@ struct Inspector {
     load_error: Option<String>,
     picture_job: Option<ImageJob>,
     picture: Option<Picture>,
+    picture_filter: image_library::Filter,
+    thumbnails: image_library::Thumbnails,
     audio: Option<audio::AudioViewer>,
     original_text: Option<original_text::Viewer>,
     preview_error: Option<String>,
@@ -456,6 +471,7 @@ impl Inspector {
                             .and_then(|i| self.library.as_ref()?.catalog.assets.get(i))
                             .map(|a| a.id.clone());
                         self.library = Some(library);
+                        self.thumbnails = image_library::Thumbnails::default();
                         self.selected = None;
                         self.audio = None;
                         self.original_text = None;
@@ -524,6 +540,7 @@ impl Inspector {
             .extend(l.catalog.assets.iter().enumerate().filter_map(|(i, a)| {
                 (l.listed[i]
                     && self.group.matches(a)
+                    && (self.group != Group::Images || self.picture_filter.matches(a))
                     && (!self.text_keys_only
                         || self.group != Group::Texts
                         || a.data
@@ -534,6 +551,19 @@ impl Inspector {
                     && terms.iter().all(|term| l.search_text[i].contains(term)))
                 .then_some(i)
             }));
+        if self.group == Group::Images {
+            let order = |i: usize| {
+                let a = &l.catalog.assets[i];
+                let id_only = a.kind == K::BpcTexture
+                    && a.data
+                        .as_ref()
+                        .and_then(|v| v.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_none();
+                (id_only, l.titles[i].as_str(), i)
+            };
+            self.visible.sort_by(|&a, &b| order(a).cmp(&order(b)));
+        }
         self.reset_scroll = true;
         self.scroll_offset = None;
     }
@@ -591,8 +621,9 @@ impl Inspector {
         let loose_image = l.paths.media_root(a.source.kind).is_some()
             && a.kind == K::File
             && preview::is_image_path(Path::new(&a.source.path));
-        let original = if a.kind == K::BpcTexture {
-            a.data.as_ref().and_then(|v| {
+        let image_asset = l.item_icon(a).map(|i| &l.catalog.assets[i]).unwrap_or(a);
+        let original = if image_asset.kind == K::BpcTexture {
+            image_asset.data.as_ref().and_then(|v| {
                 Some((
                     usize::try_from(v.get("row")?.as_u64()?).ok()?,
                     u64::from_str_radix(v.get("resource_id")?.as_str()?, 16).ok()?,
@@ -606,9 +637,13 @@ impl Inspector {
         }
         let (tx, rx) = mpsc::channel();
         self.picture_job = Some(rx);
-        let (path, key, name) = (a.source.path.clone(), a.key.clone(), a.name.clone());
+        let (path, key, name) = (
+            image_asset.source.path.clone(),
+            a.key.clone(),
+            a.name.clone(),
+        );
         let paths = l.paths.clone();
-        let source_kind = a.source.kind;
+        let source_kind = image_asset.source.kind;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = if let Some((row, id)) = original
@@ -862,6 +897,22 @@ impl Inspector {
                     self.refresh_list();
                     next = self.visible.first().copied();
                 }
+                if self.group == Group::Images {
+                    ui.horizontal_wrapped(|ui| {
+                        for filter in image_library::Filter::ALL {
+                            if ui
+                                .selectable_label(self.picture_filter == filter, filter.label())
+                                .clicked()
+                                && self.picture_filter != filter
+                            {
+                                self.picture_filter = filter;
+                                self.refresh_list();
+                                category_changed = true;
+                                next = self.visible.first().copied();
+                            }
+                        }
+                    });
+                }
                 d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
                 ui.separator();
                 let reset = std::mem::take(&mut self.reset_scroll);
@@ -894,12 +945,19 @@ impl Inspector {
                     area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
                         for row in rows {
                             let i = self.visible[row];
-                            if asset_row(
-                                ui,
-                                &l.catalog.assets[i],
-                                &l.titles[i],
-                                self.selected == Some(i),
-                            ) {
+                            let asset = &l.catalog.assets[i];
+                            let thumb_index = if Group::Images.matches(asset) {
+                                Some(i)
+                            } else {
+                                l.item_icon(asset)
+                            };
+                            let thumb = thumb_index.and_then(|j| {
+                                let image = &l.catalog.assets[j];
+                                l.paths
+                                    .media_root(image.source.kind)
+                                    .and_then(|root| self.thumbnails.get(ctx, j, image, root))
+                            });
+                            if asset_row(ui, asset, &l.titles[i], self.selected == Some(i), thumb) {
                                 next = Some(i);
                             }
                         }
@@ -933,15 +991,15 @@ impl Inspector {
             let a = &l.catalog.assets[index];
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.history.is_empty(), egui::Button::new("Zurück")).clicked() { back = true; }
-                d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2);
-                d::small(ui, d::source(a.source.kind), d::MUTED);
+                if !matches!(a.kind,K::Item|K::Resource) { d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2); }
+                if a.source.kind!=SourceKind::ReferenceBundle { d::small(ui, d::source(a.source.kind), d::MUTED); }
             });
             if a.kind == K::TextEntry {
                 ui.add(egui::Label::new(RichText::new(&l.titles[index]).monospace().size(21.0).strong()).wrap().selectable(true));
                 d::small(ui, format!("0x{}", a.key), d::MUTED);
             } else {
                 ui.label(RichText::new(&l.titles[index]).size(28.0).strong());
-                d::small(ui, &a.key, d::MUTED);
+                if a.kind != K::BpcTexture { d::small(ui, &a.key, d::MUTED); }
             }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
@@ -971,12 +1029,17 @@ impl Inspector {
                         if let Some(picture) = &self.picture { show_picture(ui, picture); }
                         else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
                         let linked_reward = match &l.content[index] {
-                            Some(Content::Quest(q)) => story_view::quest(ui,q,&a.references).and_then(|id|l.by_id.get(&id).copied()),
-                            Some(Content::Item(item)) => { story_view::item(ui,item,a.kind); None },
+                            Some(Content::Quest(q)) => story_view::quest(ui,q,|item_id| {
+                                let item=l.by_id.get(item_id).and_then(|i|l.catalog.assets.get(*i))?;
+                                let i=l.item_icon(item)?;
+                                let image=&l.catalog.assets[i];
+                                self.thumbnails.get(ctx,i,image,l.paths.media_root(image.source.kind)?).cloned()
+                            }).and_then(|id|l.by_id.get(&id).copied()),
+                            Some(Content::Item(item)) => { story_view::item(ui,item); None },
                             None => None,
                         };
                         if let Some(audio) = &mut self.audio { audio.ui(ui); }
-                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
+                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
                         else if l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
                             d::graph(ui, a);
                             d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);
@@ -985,6 +1048,7 @@ impl Inspector {
                         }
                         if let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
                         if Group::Images.matches(a) { return; }
+                        if a.kind==K::Quest { navigate=linked_reward; return; }
                         ui.add_space(10.0);
                         ui.label(RichText::new("Direkte Beziehungen").size(19.0).strong());
                         let direct = links(ui, a.references.iter().take(4), l);
@@ -1010,7 +1074,13 @@ impl Inspector {
     }
 }
 
-fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool {
+fn asset_row(
+    ui: &mut egui::Ui,
+    a: &Asset,
+    title: &str,
+    selected: bool,
+    thumb: Option<&egui::TextureHandle>,
+) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::click());
     let p = ui.painter_at(rect);
@@ -1035,32 +1105,47 @@ fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool 
             accent,
         );
     }
-    d::tile(
-        &p,
-        egui::Rect::from_min_size(rect.min + vec2(11.0, 10.0), vec2(34.0, 34.0)),
-        token,
-        accent,
-    );
+    let plain_item = matches!(a.kind, K::Item | K::Resource);
+    let tile = egui::Rect::from_min_size(rect.min + vec2(11.0, 10.0), vec2(34.0, 34.0));
+    if let Some(thumb) = thumb {
+        let [w, h] = thumb.size();
+        let scale = 34.0 / w.max(h) as f32;
+        let image =
+            egui::Rect::from_center_size(tile.center(), vec2(w as f32 * scale, h as f32 * scale));
+        p.rect_filled(tile, 4.0, d::BASE);
+        p.image(
+            thumb.id(),
+            image,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else if !plain_item {
+        d::tile(&p, tile, token, accent);
+    }
     let available = (rect.width() - 63.0).max(1.0);
     line(
         &p,
-        rect.min + vec2(55.0, 9.0),
+        rect.min + vec2(55.0, if plain_item { 17.0 } else { 9.0 }),
         title,
         available,
         15.0,
         d::TEXT,
     );
-    let sub = if a.kind == K::BpcTexture {
+    let sub = if plain_item {
+        String::new()
+    } else if a.kind == K::BpcTexture {
         match a
             .data
             .as_ref()
             .and_then(|v| Some((v.get("width")?.as_u64()?, v.get("height")?.as_u64()?)))
         {
-            Some((w, h)) => format!("{w} × {h}  /  Originaltextur"),
-            None => "Originaltextur".into(),
+            Some((w, h)) => format!("{w} × {h}"),
+            None => String::new(),
         }
     } else if a.kind == K::TextEntry {
         format!("Text-ID 0x{}", a.key)
+    } else if a.source.kind == SourceKind::ReferenceBundle {
+        name.to_owned()
     } else {
         format!("{}  /  {}", name, d::source(a.source.kind))
     };
@@ -1128,19 +1213,12 @@ fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
                 );
             });
         });
-    d::small(
-        ui,
-        format!(
-            "{}  /  {}  /  {w} x {h}",
-            match picture.origin {
-                PictureOrigin::Collection => "Lokale Bildzuordnung",
-                PictureOrigin::Loose => "Bilddatei",
-                PictureOrigin::OriginalTexture => "Originaltextur",
-            },
-            picture.file
-        ),
-        d::MUTED,
-    );
+    let caption = match picture.origin {
+        PictureOrigin::Collection => format!("Lokale Bildzuordnung · {} · {w} × {h}", picture.file),
+        PictureOrigin::Loose => format!("{} · {w} × {h}", picture.file),
+        PictureOrigin::OriginalTexture => format!("{w} × {h}"),
+    };
+    d::small(ui, caption, d::MUTED);
 }
 
 fn links<'a>(
@@ -1212,6 +1290,7 @@ fn source_view(ui: &mut egui::Ui, a: &Asset, cache: &mut Option<String>) {
 impl eframe::App for Inspector {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        self.thumbnails.collect(ctx);
         self.header(ctx);
         if self.library.is_some() {
             self.list(ctx);
@@ -1292,7 +1371,7 @@ mod tests {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for caption in ["kurz".to_owned(), "Sehr langer Name / ".repeat(80)] {
                     let top = ui.next_widget_position().y;
-                    asset_row(ui, a, &caption, false);
+                    asset_row(ui, a, &caption, false, None);
                     assert_eq!(ui.next_widget_position().y - top, ROW);
                 }
             });

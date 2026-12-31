@@ -1,5 +1,5 @@
 use super::*;
-use crate::quest_content::CHEST_LANDMARK_POINTER;
+use crate::quest_content::{CHEST_LANDMARK_POINTER, bundle_item_pointer};
 use AssetKind::*;
 
 const BUNDLE: SourceKind = SourceKind::ReferenceBundle;
@@ -187,18 +187,12 @@ fn add(
                     ("/Chain/NextChallengeInChain", Quest),
                     ("/Chain/ChallengeToDisplayAwardsFrom", Quest),
                     ("/Chain/ChallengeToResetTo", Quest),
-                    ("/PossessParams/ItemSpec/ItemSpec/ItemSpec/Resource", Item),
                     (CHEST_LANDMARK_POINTER, Landmark),
-                    (
-                        "/CraftParams/ItemSpecFilter/ItemSpec/ItemSpec/Resource",
-                        Item,
-                    ),
-                    (
-                        "/EquipParams/ItemSpecFilter/ItemSpec/ItemSpec/Resource",
-                        Item,
-                    ),
                 ],
             );
+            if let Some(pointer) = bundle_item_pointer(&row) {
+                refs.fields(&row, &[(pointer, Item)]);
+            }
             refs.array(&row, "/CompleteAllQuestsParams/NPCs", &[("/NPC", Entity)]);
         }
         Table::DerivedQuest => refs.fields(

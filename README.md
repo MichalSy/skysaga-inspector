@@ -19,10 +19,10 @@ SkySaga: Infinite Isles als Andenken erhalten und seine Spielwelt wieder erkundb
 
 Der Inspektor zeigt Spielinhalte, keine allgemeine Dateiliste. Die CLI kann den technischen Dateibestand weiterhin ausgeben. Quellen lassen sich manuell neu laden.
 
-- **Quests, Texte und Items:** Originale Questtexte und die meisten Itemnamen aus den Sprachtabellen. Im Kopf lässt sich die Spielsprache wechseln; bei fehlendem Text gilt der englische Ersatz pro Feld. Unter **Texte** stehen die belegten symbolischen Schlüssel links und alle verfügbaren Sprachfassungen rechts. Unbekannte Schlüssel werden nicht geraten, sondern als Text-ID dargestellt.
-- **Bilder:** Originale 2D-Texturen (BGRA und BC1/BC2/BC3) werden direkt aus den BPCs geladen. Dazu kommen lose PNG-, JPEG- und WebP-Dateien.
+- **Quests, Texte und Items:** Originale Questtexte, benötigte Gegenstände und mögliche Gegenstandsbelohnungen mit belegten Mengen. Eindeutig zugeordnete Original-Icons erscheinen in der Itemliste, im Itemdetail und in Questzeilen. Die Sprachwahl nutzt englischen Ersatz bei fehlendem Text. Unter **Texte** stehen die belegten Schlüssel und ihre Sprachfassungen.
+- **Bilder:** Originale Pixel (BGRA und BC1/BC2/BC3) werden direkt aus den BPCs geladen. Die Liste zeigt Miniaturen und den belegten Schlüssel oder die Original-Ressourcen-ID. Die Filter **Icons** und **2D & UI** finden benannte Icons und Bilder mit nachgewiesenem UI-Bezug. Dazu kommen lose PNG-, JPEG- und WebP-Dateien.
 - **Modelle und Animationen:** Räumliche Vorschau aus Voxelbelegung oder gemessener Begrenzungsbox sowie Informationen zu Animationsclips. Kein Originalmesh oder animiertes Rig.
-- **UI:** Farbproben und Stildefinitionen als Text; keine Ausführung von HTML oder Skripten.
+- **UI:** UI-Layoutdaten werden zu Bildern mit eindeutig passenden Referenz-IDs verlinkt. Ohne belegte Sprite-Rechtecke wird noch kein Spielbildschirm nachgebaut. UI-Stile bleiben als Farben und Text lesbar.
 - **Sounds:** Wwise-Ereignisse und Bankzuordnungen aus dem Katalog; frei vorliegende kompatible WAV-Dateien mit Wellenform und Wiedergabe.
 
 Der Rust-Leser öffnet BPC v6 und lädt beim Start oder erneuten Laden Texte und Texturköpfe direkt aus der Installation. Bildpixel werden bei Auswahl dekodiert. Decoder für Originalmeshes und Originalsound fehlen noch. Details stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).

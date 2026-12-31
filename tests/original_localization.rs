@@ -1,5 +1,5 @@
 use skysaga_inspector::{
-    AssetKind, SourceKind,
+    AssetKind, ReferenceStatus, SourceKind,
     bpc::Archive,
     build_catalog,
     original_locale::{Locale, OriginalLocales, text_id},
@@ -42,8 +42,59 @@ fn reads_quest_texts_in_all_nine_languages() {
         assert!(!q.title.contains('{'));
     }
     assert_ne!(read(Locale::De).title, read(Locale::En).title);
+    let balustrade = read(Locale::De);
+    let needed = balustrade.required_item.unwrap();
+    assert_eq!(
+        (needed.key.as_str(), needed.count),
+        ("Fence_Stone_A", Some(1))
+    );
+    assert!(needed.target_id.is_some());
+    let coins = balustrade
+        .rewards
+        .iter()
+        .find(|r| r.key == "Coins")
+        .unwrap();
+    assert_eq!(coins.quantity, Some(200));
+    assert!(!coins.boosted);
+    let verify_icon = |target_id: &str, key: &str, resource_id: &str| {
+        let item = catalog.assets.iter().find(|a| a.id == target_id).unwrap();
+        let link = item
+            .references
+            .iter()
+            .find(|r| r.target_kind == AssetKind::BpcTexture && r.pointer == "/image/icon")
+            .unwrap();
+        assert_eq!(link.status, ReferenceStatus::Resolved);
+        assert_eq!(link.target_key, key);
+        let icon = catalog
+            .assets
+            .iter()
+            .find(|a| link.target_ids.as_slice() == [a.id.as_str()])
+            .unwrap();
+        assert_eq!(icon.data.as_ref().unwrap()["resource_id"], resource_id);
+    };
+    verify_icon(
+        coins.target_id.as_deref().unwrap(),
+        "t_drop_Coins_icon",
+        "D39236A4FBAA149D",
+    );
 
     let german = QuestContentIndex::with_language(&catalog, &localized, Locale::De, None);
+    let collect_iron = catalog
+        .assets
+        .iter()
+        .find(|a| {
+            a.kind == AssetKind::Quest
+                && a.source.kind == SourceKind::ReferenceBundle
+                && a.key == "AQ_Arctic_Mastery_01_Step_03"
+        })
+        .unwrap();
+    let iron = german.quest(collect_iron).unwrap().required_item.unwrap();
+    assert_eq!((iron.key.as_str(), iron.count), ("Metal_Ore", Some(10)));
+    verify_icon(
+        iron.target_id.as_deref().unwrap(),
+        "t_drop_Metal_Ore_icon",
+        "C3224DC33FB57D7B",
+    );
     let arctic = catalog
         .assets
         .iter()
@@ -71,6 +122,7 @@ fn reads_quest_texts_in_all_nine_languages() {
         .find(|a| a.kind == AssetKind::Item && a.key == "CrystalGem")
         .unwrap();
     let item = german.item(crystal).unwrap();
+    verify_icon(&crystal.id, "t_drop_CrystalGem_icon", "FBD9AE5545FA0767");
     assert_eq!(item.name, "Kristall");
     assert_eq!(
         item.name_key.as_deref(),

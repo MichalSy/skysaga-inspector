@@ -3,6 +3,7 @@ use std::{collections::HashMap, fs, io::Read, path::PathBuf};
 
 mod media;
 mod tables;
+mod texture_keys;
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
     };
     inventory(&mut catalog, &original);
     inventory_bpc_assets(&mut catalog, &original);
+    inventory_bpc_ui(&mut catalog, &original);
     if let Some(path) = reference {
         match root(path) {
             Ok(path) if catalog.build.is_none_or(|build| build == REFERENCE_BUILD) => {
@@ -51,6 +53,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
         .assets
         .sort_by(|a, b| (a.kind, &a.key, &a.id).cmp(&(b.kind, &b.key, &b.id)));
     resolve(&mut catalog.assets);
+    texture_keys::apply(&mut catalog.assets);
     Ok(catalog)
 }
 
@@ -86,7 +89,7 @@ fn inventory_bpc_assets(catalog: &mut Catalog, original: &Path) {
             }
             let mut origin = source(SourceKind::Original, &path, catalog.build);
             origin.pointer = Some(format!("/entries/{}", entry.row));
-            let (name, kind, data) = if entry.kind() == 0 {
+            let (name, key, kind, data) = if entry.kind() == 0 {
                 let mut head = [0; 124];
                 if pack.read_prefix(row, &mut head).is_err() {
                     continue;
@@ -100,15 +103,19 @@ fn inventory_bpc_assets(catalog: &mut Catalog, original: &Path) {
                 let name = names
                     .as_deref()
                     .and_then(|names| manifest_name(names, entry.name_offset));
+                let key = name
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("0x{:016X}", entry.resource_id));
                 (
-                    name.map(str::to_owned)
-                        .unwrap_or_else(|| format!("Textur {bank} · {}", entry.row)),
+                    key.clone(),
+                    key,
                     AssetKind::BpcTexture,
                     serde_json::json!({"row":entry.row,"resource_id":format!("{:016X}",entry.resource_id),"name":name,"width":meta.width,"height":meta.height,"format":meta.format,"levels":meta.levels}),
                 )
             } else {
                 (
                     format!("Sprachtabelle {bank} · {}", entry.row),
+                    format!("{bank}:{}", entry.row),
                     AssetKind::StringTable,
                     serde_json::json!({"row":entry.row,"payload_size":entry.unpacked_size}),
                 )
@@ -120,7 +127,7 @@ fn inventory_bpc_assets(catalog: &mut Catalog, original: &Path) {
             };
             catalog.assets.push(Asset {
                 id: format!("{prefix}:{path}:{}", entry.row),
-                key: format!("{bank}:{}", entry.row),
+                key,
                 name,
                 kind,
                 status: AssetStatus::Metadata,
@@ -129,6 +136,95 @@ fn inventory_bpc_assets(catalog: &mut Catalog, original: &Path) {
                 data: Some(data),
                 size_bytes: Some(u64::from(entry.stored_size())),
             });
+        }
+    }
+}
+
+fn inventory_bpc_ui(catalog: &mut Catalog, original: &Path) {
+    let mut index = HashMap::<u64, Option<usize>>::new();
+    for (i, asset) in catalog
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == AssetKind::BpcTexture)
+    {
+        if let Some(id) = asset
+            .data
+            .as_ref()
+            .and_then(|d| d.get("resource_id"))
+            .and_then(Value::as_str)
+            .and_then(|id| u64::from_str_radix(id, 16).ok())
+        {
+            index
+                .entry(id)
+                .and_modify(|old| *old = None)
+                .or_insert(Some(i));
+        }
+    }
+    let banks: Vec<_> = catalog
+        .assets
+        .iter()
+        .filter(|a| a.kind == AssetKind::Container)
+        .map(|a| a.source.path.clone())
+        .collect();
+    for path in banks {
+        let Ok(mut pack) = bpc::Archive::open(&original.join(&path)) else {
+            continue;
+        };
+        for row in 0..pack.entries.len() {
+            let entry = pack.entries[row];
+            if entry.kind() != 38 || !entry.flags_known() || entry.unpacked_size > 8 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(payload) = pack.read_payload(row) else {
+                continue;
+            };
+            let Some(layout) = bpc_ui::parse_prefix(&payload, payload.len(), entry.resource_id)
+            else {
+                continue;
+            };
+            let mut provenance = source(SourceKind::Original, &path, catalog.build);
+            provenance.pointer = Some(format!("/entries/{row}"));
+            let mut refs = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(section) = layout.sections.iter().find(|section| section.tag == "iVAL") {
+                for (offset, value) in payload[section.offset..section.offset + section.size]
+                    .windows(8)
+                    .step_by(4)
+                    .enumerate()
+                {
+                    let id = u64::from_le_bytes(value.try_into().unwrap());
+                    let Some(Some(i)) = index.get(&id).copied() else {
+                        continue;
+                    };
+                    if !seen.insert(i) {
+                        continue;
+                    }
+                    let a = &mut catalog.assets[i];
+                    if let Some(data) = a.data.as_mut().and_then(Value::as_object_mut) {
+                        if let Some(usage) = data
+                            .entry("ui_layouts")
+                            .or_insert_with(|| Value::Array(Vec::new()))
+                            .as_array_mut()
+                        {
+                            usage.push(Value::String(layout.name.clone()));
+                        }
+                    }
+                    let pointer = format!("/entries/{row}/iVAL/{}", offset * 4);
+                    refs.push(Reference {
+                        pointer: pointer.clone(),
+                        source: Provenance {
+                            pointer: Some(pointer),
+                            ..provenance.clone()
+                        },
+                        target_kind: AssetKind::BpcTexture,
+                        target_key: a.key.clone(),
+                        status: ReferenceStatus::Resolved,
+                        target_ids: vec![a.id.clone()],
+                    });
+                }
+            }
+            catalog.assets.push(Asset { id:format!("bpc-ui:{path}:{row}"), key:layout.name.clone(), name:layout.name, kind:AssetKind::UiLayout, status:AssetStatus::Metadata, source:provenance, references:refs, data:Some(serde_json::json!({"row":row,"resource_id":format!("{:016X}",entry.resource_id),"sections":layout.sections})), size_bytes:Some(u64::from(entry.stored_size())) });
         }
     }
 }
