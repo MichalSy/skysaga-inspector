@@ -52,6 +52,14 @@ impl Inspector {
                 {
                     self.selected = None;
                 }
+                if self.selected.is_none() {
+                    self.selected = catalog
+                        .assets
+                        .iter()
+                        .find(|asset| asset.kind == AssetKind::Quest)
+                        .or_else(|| catalog.assets.first())
+                        .map(|asset| asset.id.clone());
+                }
                 self.catalog = Some(catalog);
             }
             Err(error) => self.error = Some(error),
@@ -64,22 +72,28 @@ impl eframe::App for Inspector {
         self.receive();
         egui::TopBottomPanel::top("sources").show(ctx, |ui| {
             ui.heading("SkySaga Inspektor");
-            egui::Grid::new("paths").show(ui, |ui| {
-                ui.label("Originalordner");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.original)
-                        .desired_width(500.0)
-                        .hint_text("Ordner, der Client enthält"),
-                );
-                ui.end_row();
-                ui.label("C#-Referenz (optional)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.reference)
-                        .desired_width(500.0)
-                        .hint_text("Ordner, der Bundled und Servers enthält"),
-                );
-                ui.end_row();
-            });
+            for (label, input, hint) in [
+                (
+                    "Originalordner",
+                    &mut self.original,
+                    "Ordner, der Client enthält",
+                ),
+                (
+                    "C#-Referenz (optional)",
+                    &mut self.reference,
+                    "Ordner, der Bundled und Servers enthält",
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    let height = ui.spacing().interact_size.y;
+                    ui.add_sized([140.0, height], egui::Label::new(label));
+                    let width = ui.available_width().min(680.0);
+                    ui.add_sized(
+                        [width, height],
+                        egui::TextEdit::singleline(input).hint_text(hint),
+                    );
+                });
+            }
             ui.horizontal(|ui| {
                 let ready = !self.original.trim().is_empty() && self.pending.is_none();
                 if ui
@@ -250,7 +264,9 @@ fn main() -> eframe::Result {
     let original = args.next();
     let reference = args.next();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1160.0, 760.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1160.0, 760.0])
+            .with_min_inner_size([620.0, 380.0]),
         ..Default::default()
     };
     eframe::run_native(
