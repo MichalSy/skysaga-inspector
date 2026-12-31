@@ -53,6 +53,7 @@ Abnahme des ersten Ausschnitts: Der Katalog findet die 16 Container und kennzeic
 
 - Python 3.14.10, `file` 5.48, `ffprobe` 9.0.2 und Git sind vorhanden. Rust und Cargo 1.100.1 sind unter `~/.cargo/bin` vorhanden, aber nicht im PATH der verwendeten Shell. Für die Analyse war keine zusätzliche Installation nötig.
 - [REA](https://github.com/morluto/rea) und der veröffentlichte [Skill](https://skills.sh/morluto/rea/reverse-engineer-anything) wurden als Methodik geprüft. Der Skill ist in der laufenden Sitzung nicht registriert. Seine öffentlich sichtbare Anleitung empfiehlt, normale Quellwerkzeuge für Quellanalysen zu verwenden und REA erst bei einer konkreten Binär- oder Laufzeitfrage zuzuschalten. Hier wurden keine REA-Provider installiert oder ausgeführt.
+- [REA](https://github.com/morluto/rea) wird über `npx rea-agents` für die Mesh-Payload-Anzeige verwendet. Die Methodikwahl erfolgte unabhängig von der veröffentlichten Anleitung; für die zlib-Datenpfade reichten Python und Rust.
 - Vor einem weiteren Tool-Setup erst die konkrete Formatfrage, zulässige Datenquelle, benötigte Version und Lizenz festhalten. Inventur, Tabellenanalyse und Vorschau mit Testdateien brauchen keinen Debugger und keinen gestarteten Spielclient.
 
 ## Offene Entscheidungen
