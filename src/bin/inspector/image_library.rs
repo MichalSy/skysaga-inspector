@@ -89,7 +89,7 @@ fn class(asset: &Asset) -> Class {
 
 const WORKERS: usize = 3;
 const CACHE: usize = 96;
-const THUMB_SIZE: usize = 36;
+const THUMB_SIZE: usize = 72;
 type Job = Receiver<Option<egui::ColorImage>>;
 
 #[derive(Default)]

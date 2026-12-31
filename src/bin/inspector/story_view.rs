@@ -11,61 +11,49 @@ pub fn quest(
     mut icon: impl FnMut(&str) -> Option<egui::TextureHandle>,
 ) -> Option<String> {
     let mut next = None;
-    pane(ui, "Aufgabe", |ui| {
-        if let Some(objective) = &q.objective {
-            ui.label(RichText::new(objective).size(22.0).strong());
-            d::small(ui, "Aus Questaktion und Zielwert abgeleitet", d::MUTED);
-        } else {
-            d::small(ui, "Kein lesbares Ziel in diesem Datensatz.", d::MUTED);
-        }
-        if let Some(job) = &q.job {
-            ui.label(format!("Beruf / Kategorie: {job}"));
-        }
-    });
-    if let Some(item) = &q.required_item {
-        let title = match q.action.as_deref() {
-            Some("Craft") => "Herzustellende Gegenstände",
-            Some("Harvest") => "Zu sammelnde Gegenstände",
-            Some("Equip") => "Ausrüstung",
-            Some("BuyItem") => "Zu kaufende Gegenstände",
-            Some("SellItem") => "Zu verkaufende Gegenstände",
-            _ => "Benötigte Gegenstände",
-        };
-        pane(ui, title, |ui| {
-            egui::Grid::new("quest-required-items")
-                .num_columns(3)
-                .spacing(egui::vec2(16.0, 8.0))
-                .min_col_width(46.0)
-                .show(ui, |ui| {
-                    let count = item
-                        .count
-                        .map(|n| format!("{n} ×"))
-                        .unwrap_or_else(|| "-".to_owned());
-                    ui.strong(count);
-                    item_graphic(ui, item.target_id.as_deref().and_then(&mut icon));
-                    if let Some(id) = &item.target_id {
-                        if ui.link(&item.name).on_hover_text(&item.key).clicked() {
-                            next = Some(id.clone());
-                        }
-                    } else {
-                        ui.label(&item.name);
-                    }
-                    ui.end_row();
-                    if let Some(material) = &item.material {
-                        ui.label("");
-                        ui.label("");
-                        d::small(ui, format!("Material: {material}"), d::MUTED);
-                        ui.end_row();
-                    }
-                });
-        });
+    if let Some(description) = &q.description {
+        ui.add(
+            egui::Label::new(RichText::new(description).size(17.0))
+                .wrap()
+                .selectable(true),
+        );
     }
-    pane(ui, "Belohnungen", |ui| {
-        if let Some(xp) = q.experience {
-            ui.label(format!("{xp} Erfahrungspunkte"));
+    if let Some(lore) = &q.lore
+        && Some(lore) != q.description.as_ref()
+    {
+        ui.add(
+            egui::Label::new(RichText::new(lore).size(15.0).color(d::MUTED))
+                .wrap()
+                .selectable(true),
+        );
+    }
+    ui.add_space(15.0);
+    ui.columns(2, |columns| {
+        let [left, right] = columns else { return };
+        section(left, "Anforderungen");
+        if let Some(item) = &q.required_item {
+            let sprite = item.target_id.as_deref().and_then(&mut icon);
+            if item_line(
+                left,
+                &item.name,
+                item.count,
+                sprite,
+                item.target_id.is_some(),
+                &item.key,
+                item.material.as_deref(),
+            ) {
+                next = item.target_id.clone();
+            }
+        } else {
+            d::small(left, "Keine Gegenstände hinterlegt", d::MUTED);
+        }
+        section(right, "Belohnungen");
+        let xp = q.experience.filter(|&n| n > 0);
+        if let Some(xp) = xp {
+            right.label(RichText::new(format!("{xp} EP")).size(17.0).strong());
         }
         let mut seen = std::collections::HashSet::new();
-        let items: Vec<_> = q
+        let mut rewards = q
             .rewards
             .iter()
             .filter(|r| matches!(r.kind, AssetKind::Item | AssetKind::Resource))
@@ -77,93 +65,97 @@ pub fn quest(
                     r.target_id.as_deref(),
                 ))
             })
-            .collect();
-        if items.is_empty() {
-            d::small(ui, "Keine Gegenstandsbelohnung belegt", d::MUTED);
-        } else {
-            ui.strong("Mögliche Gegenstände");
-            egui::Grid::new("quest-reward-items")
-                .num_columns(3)
-                .spacing(egui::vec2(16.0, 8.0))
-                .min_col_width(46.0)
-                .show(ui, |ui| {
-                    for reward in items {
-                        ui.strong(
-                            reward
-                                .quantity
-                                .map(|n| format!("{n} ×"))
-                                .unwrap_or_else(|| "-".to_owned()),
-                        );
-                        item_graphic(ui, reward.target_id.as_deref().and_then(&mut icon));
-                        let name = reward.name.as_deref().unwrap_or(&reward.key);
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(id) = &reward.target_id {
-                                if ui
-                                    .link(name)
-                                    .on_hover_text(reward.path.join(" → "))
-                                    .clicked()
-                                {
-                                    next = Some(id.clone());
-                                }
-                            } else {
-                                ui.label(name);
-                            }
-                            if reward.boosted {
-                                d::small(ui, "Boost-Alternative", d::MUTED);
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
+            .peekable();
+        let empty = rewards.peek().is_none();
+        if empty && xp.is_none() {
+            d::small(right, "Keine Belohnungen hinterlegt", d::MUTED);
         }
-        if q.rewards_truncated {
-            d::small(
-                ui,
-                "Weitere Verweise sind nicht vollständig aufgelöst.",
-                d::AMBER,
-            );
+        if !empty {
+            d::small(right, "Mögliche Gegenstände", d::MUTED);
         }
-    });
-    pane(ui, "Spieltexte", |ui| {
-        text_field(
-            ui,
-            "Titel",
-            q.title_localized.then_some(q.title.as_str()),
-            q.title_key.as_deref(),
-        );
-        text_field(
-            ui,
-            "Beschreibung",
-            q.description.as_deref(),
-            q.description_key.as_deref(),
-        );
-        text_field(ui, "Hintergrund", q.lore.as_deref(), q.lore_key.as_deref());
-        if q.english_fallback {
-            d::small(ui, "Englischer Ersatztext vorhanden", d::MUTED);
-        }
-        if q.title_key.is_none()
-            && q.description_key.is_none()
-            && q.lore_key.is_none()
-            && q.description.is_none()
-            && q.lore.is_none()
-        {
-            d::small(
-                ui,
-                "Für diese Quest sind keine Originaltexte hinterlegt.",
-                d::MUTED,
-            );
-        } else if (q.title_key.is_some() && !q.title_localized)
-            || (q.description_key.is_some() && q.description.is_none())
-            || (q.lore_key.is_some() && q.lore.is_none())
-        {
-            d::small(
-                ui,
-                "Für einzelne Felder ist kein Text hinterlegt, auch nicht auf Englisch.",
-                d::MUTED,
-            );
+        for reward in rewards {
+            let sprite = reward.target_id.as_deref().and_then(&mut icon);
+            if item_line(
+                right,
+                reward.name.as_deref().unwrap_or(&reward.key),
+                reward.quantity,
+                sprite,
+                reward.target_id.is_some(),
+                &reward.key,
+                reward.boosted.then_some("Boost-Alternative"),
+            ) {
+                next = reward.target_id.clone();
+            }
         }
     });
     next
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(20.0).strong());
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+fn item_line(
+    ui: &mut egui::Ui,
+    name: &str,
+    count: Option<u64>,
+    icon: Option<egui::TextureHandle>,
+    linked: bool,
+    key: &str,
+    detail: Option<&str>,
+) -> bool {
+    let caption = count.map_or_else(|| name.to_owned(), |n| format!("{n} × {name}"));
+    let width = ui.available_width();
+    let text_start = QUEST_ICON_SIZE + 12.0;
+    let text_width = (width - text_start).max(1.0);
+    let color = if linked { d::MINT } else { d::TEXT };
+    let measure = |text: &str, size| {
+        ui.painter()
+            .layout(
+                text.to_owned(),
+                egui::FontId::proportional(size),
+                color,
+                text_width,
+            )
+            .size()
+            .y
+    };
+    let text_height = measure(&caption, 16.0) + detail.map_or(0.0, |s| 3.0 + measure(s, 13.0));
+    let min_height = if icon.is_some() {
+        QUEST_ICON_SIZE
+    } else {
+        34.0
+    };
+    let (row, _) = ui.allocate_exact_size(
+        egui::vec2(width, min_height.max(text_height)),
+        egui::Sense::hover(),
+    );
+    let center = row.left_center() + egui::vec2(QUEST_ICON_SIZE / 2.0, 0.0);
+    item_graphic(&ui.painter_at(row), center, icon);
+    let area = egui::Rect::from_min_size(
+        egui::pos2(row.left() + text_start, row.center().y - text_height / 2.0),
+        egui::vec2(text_width, text_height),
+    );
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(key)
+            .max_rect(area)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    cell.set_width(text_width);
+    cell.spacing_mut().item_spacing.y = 3.0;
+    let label = RichText::new(caption).size(16.0).strong().color(color);
+    let response = cell.add(egui::Label::new(label).wrap().sense(if linked {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    }));
+    if let Some(detail) = detail {
+        d::small(&mut cell, detail, d::MUTED);
+    }
+    linked && response.on_hover_text(key).clicked()
 }
 
 pub fn item(ui: &mut egui::Ui, a: &ItemContent) {
@@ -197,16 +189,13 @@ pub fn item(ui: &mut egui::Ui, a: &ItemContent) {
     });
 }
 
-fn item_graphic(ui: &mut egui::Ui, icon: Option<egui::TextureHandle>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+fn item_graphic(painter: &egui::Painter, center: egui::Pos2, icon: Option<egui::TextureHandle>) {
     if let Some(icon) = icon {
         let [w, h] = icon.size();
-        let scale = 32.0 / w.max(h) as f32;
-        let dst = egui::Rect::from_center_size(
-            rect.center(),
-            egui::vec2(w as f32 * scale, h as f32 * scale),
-        );
-        ui.painter().image(
+        let scale = QUEST_ICON_SIZE / w.max(h) as f32;
+        let dst =
+            egui::Rect::from_center_size(center, egui::vec2(w as f32 * scale, h as f32 * scale));
+        painter.image(
             icon.id(),
             dst,
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
@@ -214,6 +203,8 @@ fn item_graphic(ui: &mut egui::Ui, icon: Option<egui::TextureHandle>) {
         );
     }
 }
+
+const QUEST_ICON_SIZE: f32 = 68.0;
 
 fn pane(ui: &mut egui::Ui, heading: &str, f: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()

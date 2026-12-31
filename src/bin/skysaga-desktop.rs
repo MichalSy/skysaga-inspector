@@ -238,6 +238,20 @@ fn media_collection(catalog: &mut Catalog, root: &Path) {
 }
 
 impl Library {
+    fn quest_category(&self, i: usize) -> Option<&str> {
+        match self.content.get(i)?.as_ref()? {
+            Content::Quest(q) => q.job.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn quest_categories(&self) -> std::collections::BTreeSet<&str> {
+        (0..self.content.len())
+            .filter(|&i| self.listed[i])
+            .filter_map(|i| self.quest_category(i))
+            .collect()
+    }
+
     fn item_icon(&self, asset: &Asset) -> Option<usize> {
         let link = asset
             .references
@@ -408,6 +422,7 @@ struct Inspector {
     original_text: Option<original_text::Viewer>,
     preview_error: Option<String>,
     query: String,
+    quest_category: Option<String>,
     text_keys_only: bool,
     group: Group,
     tab: Tab,
@@ -448,6 +463,13 @@ impl Inspector {
                 self.build_job = None;
                 match result {
                     Ok(mut library) => {
+                        if self
+                            .quest_category
+                            .as_deref()
+                            .is_some_and(|category| !library.quest_categories().contains(category))
+                        {
+                            self.quest_category = None;
+                        }
                         if let Some(previous) = self.library.as_ref().map(|l| l.language)
                             && library.language != previous
                             && library.languages().contains(&previous)
@@ -540,6 +562,11 @@ impl Inspector {
             .extend(l.catalog.assets.iter().enumerate().filter_map(|(i, a)| {
                 (l.listed[i]
                     && self.group.matches(a)
+                    && (self.group != Group::Quests
+                        || self
+                            .quest_category
+                            .as_deref()
+                            .is_none_or(|category| l.quest_category(i) == Some(category)))
                     && (self.group != Group::Images || self.picture_filter.matches(a))
                     && (!self.text_keys_only
                         || self.group != Group::Texts
@@ -913,6 +940,30 @@ impl Inspector {
                         }
                     });
                 }
+                if self.group == Group::Quests {
+                    let mut category = self.quest_category.clone();
+                    egui::ComboBox::from_id_salt("quest-category")
+                        .width(ui.available_width().min(220.0))
+                        .selected_text(category.as_deref().unwrap_or("Alle"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut category, None, "Alle");
+                            if let Some(l) = &self.library {
+                                for group in l.quest_categories() {
+                                    ui.selectable_value(
+                                        &mut category,
+                                        Some(group.to_owned()),
+                                        group,
+                                    );
+                                }
+                            }
+                        });
+                    if category != self.quest_category {
+                        self.quest_category = category;
+                        self.refresh_list();
+                        category_changed = true;
+                        next = self.visible.first().copied();
+                    }
+                }
                 d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
                 ui.separator();
                 let reset = std::mem::take(&mut self.reset_scroll);
@@ -991,24 +1042,35 @@ impl Inspector {
             let a = &l.catalog.assets[index];
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.history.is_empty(), egui::Button::new("Zurück")).clicked() { back = true; }
+                if a.kind == K::Quest {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                        ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
+                        if !a.references.is_empty() { ui.selectable_value(&mut self.tab, Tab::Links, "Verknüpfungen"); }
+                        ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
+                    });
+                    return;
+                }
                 if !matches!(a.kind,K::Item|K::Resource) { d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2); }
                 if a.source.kind!=SourceKind::ReferenceBundle { d::small(ui, d::source(a.source.kind), d::MUTED); }
             });
-            if a.kind == K::TextEntry {
+            if a.kind == K::Quest {
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(RichText::new(&a.key).monospace().size(13.0).color(d::MUTED)).wrap().selectable(true));
+                if &l.titles[index]!=&a.key { ui.add(egui::Label::new(RichText::new(&l.titles[index]).size(32.0).strong()).wrap().selectable(true)); }
+            } else if a.kind == K::TextEntry {
                 ui.add(egui::Label::new(RichText::new(&l.titles[index]).monospace().size(21.0).strong()).wrap().selectable(true));
                 d::small(ui, format!("0x{}", a.key), d::MUTED);
             } else {
                 ui.label(RichText::new(&l.titles[index]).size(28.0).strong());
                 if a.kind != K::BpcTexture { d::small(ui, &a.key, d::MUTED); }
             }
-            ui.horizontal(|ui| {
+            if a.kind != K::Quest { ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
                 if a.kind != K::TextEntry && !Group::Images.matches(a) {
                     ui.selectable_value(&mut self.tab, Tab::Links, format!("Verknüpfungen ({})", a.references.len()));
                 }
                 ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
-            });
-            ui.separator();
+            }); ui.separator(); }
             let reset_detail = egui::Id::new("detail-generation");
             let reset = ui.data_mut(|data| {
                 let old = data.get_temp::<u64>(reset_detail);
