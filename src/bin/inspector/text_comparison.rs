@@ -124,24 +124,46 @@ pub fn show(ui: &mut egui::Ui, asset: &Asset, locales: &OriginalLocales, selecte
     let Some(id) = id(asset) else { return };
     let mut languages: Vec<_> = locales.available().collect();
     languages.sort_by_key(|&locale| (Some(locale) != selected, locale != Locale::En, locale));
-    for locale in languages {
-        ui.horizontal_top(|ui| {
-            flag::show(ui, locale);
-            ui.vertical(|ui| {
-                if let Some(value) = locales.resolve_id(locale, id) {
-                    let text: String = value
-                        .text
-                        .chars()
-                        .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
-                        .collect();
-                    ui.add(egui::Label::new(text).selectable(true));
-                    if value.english_fallback {
-                        d::small(ui, "Englischer Ersatz", d::AMBER);
+    let text_width = (ui.available_width() - 89.0).max(100.0);
+    egui::Grid::new(("translations", id))
+        .num_columns(2)
+        .min_col_width(72.0)
+        .min_row_height(30.0)
+        .spacing(egui::vec2(16.0, 6.0))
+        .with_row_color(|row, _| match row {
+            0 => Some(d::CARD),
+            even if even % 2 == 0 => Some(d::PANEL),
+            _ => None,
+        })
+        .show(ui, |ui| {
+            ui.strong("Sprache");
+            ui.strong("Übersetzung");
+            ui.end_row();
+            for locale in languages {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(72.0, 20.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        flag::show(ui, locale);
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.set_width(text_width);
+                    if let Some(value) = locales.resolve_id(locale, id) {
+                        let text: String = value
+                            .text
+                            .chars()
+                            .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
+                            .collect();
+                        ui.add(egui::Label::new(text).wrap().selectable(true));
+                        if value.english_fallback {
+                            d::small(ui, "Englischer Ersatz", d::AMBER);
+                        }
+                    } else {
+                        ui.label("-").on_hover_text("Keine Fassung verfügbar");
                     }
-                } else {
-                    ui.label("-").on_hover_text("Keine Fassung verfügbar");
-                }
-            });
+                });
+                ui.end_row();
+            }
         });
-    }
 }
