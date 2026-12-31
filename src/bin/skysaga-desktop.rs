@@ -697,6 +697,7 @@ impl Inspector {
 
     fn header(&mut self, ctx: &egui::Context) {
         let mut new_language = None;
+        let mut new_group = None;
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
@@ -704,12 +705,30 @@ impl Inspector {
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new("SkySaga").size(26.0).strong());
-                        d::small(ui, "ASSET-INSPEKTOR  /  LOKALES ARCHIV", d::MINT);
-                    });
+                ui.horizontal_top(|ui| {
+                    let controls_width = if self.library.is_some() { 380.0 } else { 165.0 };
+                    let tabs_width = (ui.available_width() - controls_width).max(260.0);
+                    let counts = self.library.as_ref().map(|l| l.counts).unwrap_or_default();
+                    ui.allocate_ui_with_layout(
+                        vec2(tabs_width, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.set_max_width(tabs_width);
+                            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                            for (i, group) in Group::ALL.into_iter().enumerate() {
+                                let label = egui::RichText::new(group.label()).size(15.0);
+                                let button = egui::Button::selectable(self.group == group, label)
+                                    .min_size(vec2(0.0, 30.0));
+                                if ui
+                                    .add(button)
+                                    .on_hover_text(format!("{} Einträge", counts[i]))
+                                    .clicked()
+                                {
+                                    new_group = Some(group);
+                                }
+                            }
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Quellen verwalten").clicked() {
                             self.settings_open = true;
@@ -787,6 +806,21 @@ impl Inspector {
                     });
                 });
             });
+        if let Some(group) = new_group
+            && group != self.group
+        {
+            self.group = group;
+            self.refresh_list();
+            if let Some(i) = self.visible.first().copied() {
+                self.select(i, true, ctx);
+            } else {
+                self.selected = None;
+                self.picture_job = None;
+                self.picture = None;
+                self.audio = None;
+                self.original_text = None;
+            }
+        }
         if let Some(choice) = new_language
             && let Some(l) = &mut self.library
         {
@@ -899,21 +933,6 @@ impl Inspector {
                         self.refresh_list();
                     } else if changed {
                         self.refresh_list();
-                    }
-                });
-                let counts = self.library.as_ref().map(|l| l.counts).unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                    for (n, group) in Group::ALL.into_iter().enumerate() {
-                        let label = format!("{} {}", group.label(), counts[n]);
-                        if ui.selectable_label(self.group == group, label).clicked()
-                            && self.group != group
-                        {
-                            self.group = group;
-                            self.refresh_list();
-                            category_changed = true;
-                            next = self.visible.first().copied();
-                        }
                     }
                 });
                 if self.group == Group::Texts
