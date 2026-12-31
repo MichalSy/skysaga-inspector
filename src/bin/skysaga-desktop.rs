@@ -1088,7 +1088,9 @@ impl Inspector {
                             return;
                         }
                         if let Some(text) = &mut self.original_text { text.show(ui); return; }
-                        if let Some(picture) = &self.picture { show_picture(ui, picture); }
+                        let item_view = matches!(a.kind,K::Item|K::Resource);
+                        if item_view { show_item_picture(ui,self.picture.as_ref(),self.picture_job.is_some(),self.preview_error.as_deref()); }
+                        else if let Some(picture) = &self.picture { show_picture(ui, picture); }
                         else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
                         let linked_reward = match &l.content[index] {
                             Some(Content::Quest(q)) => story_view::quest(ui,q,|item_id| {
@@ -1102,13 +1104,13 @@ impl Inspector {
                         };
                         if let Some(audio) = &mut self.audio { audio.ui(ui); }
                         else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
-                        else if l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
+                        else if !item_view && l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
                             d::graph(ui, a);
                             d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);
                         } else if l.content[index].is_none() && self.picture.is_none() && self.picture_job.is_none() && Group::Images.matches(a) {
                             ui.label(RichText::new("Keine Bildvorschau").size(21.0));
                         }
-                        if let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
+                        if !item_view && let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
                         if Group::Images.matches(a) { return; }
                         if a.kind==K::Quest { navigate=linked_reward; return; }
                         ui.add_space(10.0);
@@ -1254,25 +1256,7 @@ fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
             ui.vertical_centered(|ui| {
                 let size = vec2(w as f32 * scale, h as f32 * scale);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let p = ui.painter_at(rect);
-                if picture.alpha {
-                    let cell = 14.0;
-                    for row in 0..(rect.height() / cell).ceil() as usize {
-                        for col in 0..(rect.width() / cell).ceil() as usize {
-                            let pos = rect.min + vec2(col as f32 * cell, row as f32 * cell);
-                            let tile =
-                                egui::Rect::from_min_size(pos, vec2(cell, cell)).intersect(rect);
-                            let gray = if (row + col) % 2 == 0 { 61 } else { 88 };
-                            p.rect_filled(tile, 0.0, egui::Color32::from_gray(gray));
-                        }
-                    }
-                }
-                p.image(
-                    picture.texture.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
+                paint_picture(&ui.painter_at(rect), rect, picture);
             });
         });
     let caption = match picture.origin {
@@ -1281,6 +1265,65 @@ fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
         PictureOrigin::OriginalTexture => format!("{w} × {h}"),
     };
     d::small(ui, caption, d::MUTED);
+}
+
+const ITEM_PREVIEW_SIZE: f32 = 256.0;
+
+fn show_item_picture(
+    ui: &mut egui::Ui,
+    picture: Option<&Picture>,
+    loading: bool,
+    error: Option<&str>,
+) {
+    let (panel, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), ITEM_PREVIEW_SIZE + 24.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(panel);
+    painter.rect_filled(panel, 12.0, d::CARD);
+    if let Some(picture) = picture {
+        let [w, h] = picture.texture.size();
+        let space = (panel.width() - 24.0).clamp(1.0, ITEM_PREVIEW_SIZE);
+        let scale = (space / w as f32)
+            .min(ITEM_PREVIEW_SIZE / h as f32)
+            .min(4.0);
+        let rect =
+            egui::Rect::from_center_size(panel.center(), vec2(w as f32 * scale, h as f32 * scale));
+        paint_picture(&painter, rect, picture);
+    } else if loading {
+        let spinner = egui::Rect::from_center_size(panel.center(), vec2(22.0, 22.0));
+        let mut overlay = ui.new_child(egui::UiBuilder::new().max_rect(spinner));
+        overlay.add(egui::Spinner::new().size(22.0));
+    } else if let Some(error) = error {
+        let message = painter.layout(
+            error.to_owned(),
+            egui::FontId::proportional(13.0),
+            d::AMBER,
+            (panel.width() - 32.0).max(1.0),
+        );
+        let top_left = panel.center() - message.size() / 2.0;
+        painter.galley(top_left, message, d::AMBER);
+    }
+}
+
+fn paint_picture(p: &egui::Painter, rect: egui::Rect, picture: &Picture) {
+    if picture.alpha {
+        let cell = 14.0;
+        for row in 0..(rect.height() / cell).ceil() as usize {
+            for col in 0..(rect.width() / cell).ceil() as usize {
+                let pos = rect.min + vec2(col as f32 * cell, row as f32 * cell);
+                let tile = egui::Rect::from_min_size(pos, vec2(cell, cell)).intersect(rect);
+                let gray = if (row + col) % 2 == 0 { 61 } else { 88 };
+                p.rect_filled(tile, 0.0, egui::Color32::from_gray(gray));
+            }
+        }
+    }
+    p.image(
+        picture.texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
 }
 
 fn links<'a>(
@@ -1420,6 +1463,40 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_height_is_independent_of_loading_and_picture_dimensions() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(500.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let picture = |size| Picture {
+                    texture: ctx.load_texture(
+                        "Testbild",
+                        egui::ColorImage::filled(size, egui::Color32::WHITE),
+                        egui::TextureOptions::LINEAR,
+                    ),
+                    file: String::new(),
+                    origin: PictureOrigin::Loose,
+                    alpha: false,
+                };
+                let tall = picture([16, 128]);
+                let wide = picture([128, 16]);
+                for (image, loading, error) in [
+                    (None, false, None),
+                    (None, true, None),
+                    (None, false, Some("Lesefehler")),
+                    (Some(&tall), false, None),
+                    (Some(&wide), false, None),
+                ] {
+                    let top = ui.next_widget_position().y;
+                    show_item_picture(ui, image, loading, error);
+                    assert_eq!(ui.next_widget_position().y - top, ITEM_PREVIEW_SIZE + 24.0);
+                }
+            });
+        });
+    }
 
     #[test]
     fn short_and_long_rows_use_exactly_the_same_height() {
