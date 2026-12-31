@@ -1,0 +1,7 @@
+/game-data/
+/ref-projects/
+/target/
+/.cache/
+/exports/
+/.env
+/.env.*

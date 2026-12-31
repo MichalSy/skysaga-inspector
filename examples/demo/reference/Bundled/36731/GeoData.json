@@ -1,0 +1,8 @@
+{
+  "JobChallenges": [{"Name":"DemoQuest","Awards":{"LootTable":"DemoReward"}}],
+  "Resources": [{"Name":"DemoItem","IsInventoryItem":true,"EntityBlueprint":"DemoEntity"}],
+  "LootTables": [{"Name":"DemoReward","Entries":[{"LootTableOrList":{"LootList":"DemoList"}}]}],
+  "LootLists": [{"Name":"DemoList","Entries":[{"ItemSpec":{"Resource":"DemoItem"}}]}],
+  "Adventures": [],
+  "RewardMail": []
+}

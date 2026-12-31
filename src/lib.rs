@@ -1,0 +1,101 @@
+//! Lesender Katalog für getrennte Original- und Referenzquellen.
+mod catalog;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{io, path::Path};
+
+pub const REFERENCE_BUILD: u32 = 36731;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    pub build: Option<u32>,
+    pub assets: Vec<Asset>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub kind: AssetKind,
+    pub status: AssetStatus,
+    pub source: Provenance,
+    pub references: Vec<Reference>,
+    pub data: Option<Value>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    File,
+    Container,
+    Quest,
+    Entity,
+    Item,
+    Resource,
+    QuestVendor,
+    Adventure,
+    LootTable,
+    LootList,
+    RewardMail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetStatus {
+    Inventoried,
+    Metadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Original,
+    ReferenceBundle,
+    ReferenceDerived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub kind: SourceKind,
+    /// Relativer Pfad mit Schrägstrichen, bezogen auf die ausgewählte Eingabewurzel.
+    pub path: String,
+    /// JSON Pointer nach RFC 6901; für Dateien ohne Datensatz leer (`None`).
+    pub pointer: Option<String>,
+    pub build: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reference {
+    pub pointer: String,
+    pub source: Provenance,
+    pub target_kind: AssetKind,
+    pub target_key: String,
+    pub status: ReferenceStatus,
+    /// Mehrdeutige Treffer sind begrenzt; mindestens zwei bleiben sichtbar.
+    pub target_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceStatus {
+    Resolved,
+    Missing,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub source: Provenance,
+    pub message: String,
+}
+
+/// Inventarisiert die Originalinstallation (Installations- oder Client-Verzeichnis)
+/// und liest optional bekannte Tabellen aus der Wurzel der C#-Referenz.
+/// Quellenfehler nach dem Öffnen der Originalwurzel bleiben als Diagnosen sichtbar.
+pub fn build_catalog(original_root: &Path, reference_root: Option<&Path>) -> io::Result<Catalog> {
+    catalog::build(original_root, reference_root)
+}
