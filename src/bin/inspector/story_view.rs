@@ -123,13 +123,9 @@ fn item_line(
             .y
     };
     let text_height = measure(&caption, 16.0) + detail.map_or(0.0, |s| 3.0 + measure(s, 13.0));
-    let min_height = if icon.is_some() {
-        QUEST_ICON_SIZE
-    } else {
-        34.0
-    };
+    // Der Iconplatz bleibt auch beim asynchronen Nachladen gleich groß.
     let (row, _) = ui.allocate_exact_size(
-        egui::vec2(width, min_height.max(text_height)),
+        egui::vec2(width, QUEST_ICON_SIZE.max(text_height)),
         egui::Sense::hover(),
     );
     let center = row.left_center() + egui::vec2(QUEST_ICON_SIZE / 2.0, 0.0);
