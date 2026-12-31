@@ -4,6 +4,8 @@ mod audio;
 mod design;
 #[path = "inspector/media_view.rs"]
 mod media_view;
+#[path = "inspector/original_text.rs"]
+mod original_text;
 #[path = "inspector/preview.rs"]
 mod preview;
 #[path = "inspector/story_view.rs"]
@@ -71,18 +73,7 @@ impl Group {
         match self {
             Self::All => !matches!(asset.kind, K::File | K::Container) || image || wav,
             Self::Quests => matches!(asset.kind, K::Quest | K::QuestVendor),
-            Self::Texts => {
-                asset.kind == K::Quest
-                    && ["Name", "Description", "Lore"].iter().any(|key| {
-                        asset
-                            .data
-                            .as_ref()
-                            .and_then(|v| v.get("MeandrosInfo"))
-                            .and_then(|v| v.get(*key))
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|text| !text.trim().is_empty())
-                    })
-            }
+            Self::Texts => asset.kind == K::StringTable,
             Self::Entities => asset.kind == K::Entity,
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image,
@@ -305,6 +296,7 @@ struct Inspector {
     picture_job: Option<ImageJob>,
     picture: Option<Picture>,
     audio: Option<audio::AudioViewer>,
+    original_text: Option<original_text::Viewer>,
     preview_error: Option<String>,
     query: String,
     group: Group,
@@ -365,6 +357,7 @@ impl Inspector {
                         self.library = Some(library);
                         self.selected = None;
                         self.audio = None;
+                        self.original_text = None;
                         self.picture = None;
                         self.picture_job = None;
                         self.history.clear();
@@ -451,10 +444,27 @@ impl Inspector {
         self.raw_json = None;
         self.picture = None;
         self.audio = None;
+        self.original_text = None;
         self.preview_error = None;
         self.picture_job = None;
         let Some(l) = &self.library else { return };
         let a = &l.catalog.assets[i];
+        if a.kind == K::StringTable
+            && let Some(row) = a
+                .data
+                .as_ref()
+                .and_then(|v| v.get("row"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+        {
+            self.original_text = Some(original_text::Viewer::new(
+                ctx,
+                Path::new(l.paths.original.trim()),
+                Path::new(&a.source.path),
+                row,
+            ));
+            return;
+        }
         if loose_wav(a)
             && let Some(root) = l.paths.media_root(a.source.kind)
         {
@@ -657,6 +667,7 @@ impl Inspector {
             self.picture_job = None;
             self.picture = None;
             self.audio = None;
+            self.original_text = None;
         }
     }
 
@@ -698,6 +709,7 @@ impl Inspector {
             area.show(ui, |ui| {
                 match self.tab {
                     Tab::Overview => {
+                        if let Some(text) = &mut self.original_text { text.show(ui); return; }
                         if let Some(picture) = &self.picture { show_picture(ui, picture); }
                         else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
                         let linked_reward = match &l.content[index] {

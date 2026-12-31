@@ -1,4 +1,4 @@
-use skysaga_inspector::{Catalog, build_catalog};
+use skysaga_inspector::{Catalog, bpc::Archive, build_catalog};
 use std::{
     env,
     ffi::OsString,
@@ -124,9 +124,14 @@ fn text(out: &mut impl Write, catalog: &Catalog) -> io::Result<()> {
 fn print(out: &mut impl Write, options: Option<Options>) -> io::Result<()> {
     let Some(options) = options else {
         writeln!(out, "{HELP}")?;
+        writeln!(out, "BPC-Index: skysaga-inspector bpc-index <DATEI.bpc>")?;
         writeln!(
             out,
-            "Original: Installations- oder Client-Verzeichnis. BPCs werden nur inventarisiert."
+            "Sprachtabelle: skysaga-inspector bpc-text <DATEI.bpc> <EINTRAGSNUMMER>"
+        )?;
+        writeln!(
+            out,
+            "Original: Installations- oder Client-Verzeichnis. BPC-v6-Sprachtabellen werden bei Build 36731 katalogisiert."
         )?;
         writeln!(
             out,
@@ -152,7 +157,27 @@ fn print(out: &mut impl Write, options: Option<Options>) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let options = match parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).peekable();
+    if matches!(
+        args.peek().and_then(|a| a.to_str()),
+        Some("bpc-index" | "bpc-text")
+    ) {
+        let command = args.next().unwrap();
+        let result = print_bpc(
+            &mut io::BufWriter::new(io::stdout().lock()),
+            command == "bpc-text",
+            args,
+        );
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("BPC konnte nicht gelesen werden: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let options = match parse(args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}");
@@ -169,6 +194,38 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_bpc(
+    out: &mut impl Write,
+    text: bool,
+    mut args: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let path = args
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("BPC-Pfad fehlt"))?;
+    let row = if text {
+        Some(
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .ok_or_else(|| invalid("Erwartet eine BPC-Eintragsnummer"))?,
+        )
+    } else {
+        None
+    };
+    if args.next().is_some() {
+        return Err(invalid("Zu viele BPC-Argumente"));
+    }
+    let mut archive = Archive::open(&path)?;
+    let value = match row {
+        Some(row) => serde_json::json!({"entry":row,"strings":archive.read_text(row)?}),
+        None => serde_json::json!({"header":archive.header,"entries":archive.entries}),
+    };
+    serde_json::to_writer(&mut *out, &value).map_err(io::Error::from)?;
+    writeln!(out)?;
+    out.flush()
 }
 
 #[cfg(test)]

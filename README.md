@@ -25,7 +25,7 @@ Der Inspektor zeigt Spielinhalte, keine allgemeine Dateiliste. Die CLI kann den 
 - **UI:** Farbproben und Stildefinitionen als Text; keine Ausführung von HTML oder Skripten.
 - **Sounds:** Wwise-Ereignisse und Bankzuordnungen aus dem Katalog; frei vorliegende kompatible WAV-Dateien mit Wellenform und Wiedergabe.
 
-Die BPC-Container werden nicht geöffnet. Originalgrafiken, Originalmeshes, lokalisierte Originaltexte und Originalsounds aus diesen Containern sind daher nicht vorzeigbar.
+Der Rust-Leser öffnet BPC v6 aus Build 36731 lesend und dekodiert belegte Original-Sprachtabellen. Die automatische Zuordnung dieser Texte zu Questschlüsseln und Sprachen sowie Decoder für Originalgrafiken, Meshes und Sound fehlen noch. Der technische Aufbau und lokale Prüfbefehle stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).
 
 ### Bauen und starten
 

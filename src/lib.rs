@@ -1,4 +1,5 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
+pub mod bpc;
 mod catalog;
 pub mod quest_content;
 
@@ -47,6 +48,7 @@ pub enum AssetKind {
     UiStyle,
     AudioBank,
     AudioEvent,
+    StringTable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

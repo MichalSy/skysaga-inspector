@@ -21,6 +21,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
         diagnostics: Vec::new(),
     };
     inventory(&mut catalog, &original);
+    inventory_original_strings(&mut catalog, &original);
     if let Some(path) = reference {
         match root(path) {
             Ok(path) if catalog.build.is_none_or(|build| build == REFERENCE_BUILD) => {
@@ -51,6 +52,46 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
         .sort_by(|a, b| (a.kind, &a.key, &a.id).cmp(&(b.kind, &b.key, &b.id)));
     resolve(&mut catalog.assets);
     Ok(catalog)
+}
+
+fn inventory_original_strings(catalog: &mut Catalog, original: &Path) {
+    if catalog.build != Some(REFERENCE_BUILD) {
+        return;
+    }
+    let banks: Vec<_> = catalog
+        .assets
+        .iter()
+        .filter(|a| a.kind == AssetKind::Container)
+        .map(|a| a.source.path.clone())
+        .collect();
+    for path in banks {
+        let Ok(pack) = bpc::Archive::open(&original.join(&path)) else {
+            continue;
+        };
+        for entry in pack
+            .entries
+            .into_iter()
+            .filter(|e| e.kind() == 4 && e.flags_known())
+        {
+            let mut origin = source(SourceKind::Original, &path, catalog.build);
+            origin.pointer = Some(format!("/entries/{}", entry.row));
+            let bank = Path::new(&path)
+                .file_stem()
+                .and_then(|p| p.to_str())
+                .unwrap_or("BPC");
+            catalog.assets.push(Asset {
+                id: format!("bpc-text:{path}:{}", entry.row),
+                key: format!("{bank}:{}", entry.row),
+                name: format!("Sprachtabelle {bank} · {}", entry.row),
+                kind: AssetKind::StringTable,
+                status: AssetStatus::Metadata,
+                source: origin,
+                references: Vec::new(),
+                data: Some(serde_json::json!({"row":entry.row,"payload_size":entry.unpacked_size})),
+                size_bytes: Some(u64::from(entry.stored_size())),
+            });
+        }
+    }
 }
 
 fn root(path: &Path) -> io::Result<PathBuf> {

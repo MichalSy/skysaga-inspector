@@ -1,5 +1,7 @@
 # SkySaga: Bestandsanalyse und technischer Plan
 
+Die folgende Bestandsaufnahme beschreibt den Ausgangspunkt. Neuere, direkt an Build 36731 geprüfte Befunde stehen in [BPC und Sprachtabellen](BPC-36731.md).
+
 ## Ergebnis in Kürze
 
 Für Alpha 10 Build 36731 liegen zwei unterschiedliche Datenwege vor: der Originalclient mit großen Ressourcencontainern und bereits lesbare, buildbezogene Daten in den mitgelieferten Referenzprojekten. Wir können einen nützlichen Katalog für Spieldefinitionen aufbauen, ohne auf einen Decoder für die Originalcontainer warten zu müssen. Ein Eintrag aus einer Referenztabelle ist aber kein Nachweis, dass wir das dazugehörige Originalmodell, Bild oder Audio bereits laden können.

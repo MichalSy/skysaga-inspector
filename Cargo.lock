@@ -2217,6 +2217,7 @@ name = "skysaga-inspector"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "flate2",
  "image",
  "rodio",
  "serde",

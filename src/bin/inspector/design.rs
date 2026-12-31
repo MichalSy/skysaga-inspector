@@ -50,6 +50,7 @@ pub fn kind(k: K) -> (&'static str, &'static str, C) {
         K::UiStyle => ("UI-Stil", "U", C::from_rgb(234, 166, 228)),
         K::AudioBank => ("Soundbank", "B", C::from_rgb(117, 218, 179)),
         K::AudioEvent => ("Soundereignis", "S", C::from_rgb(117, 218, 179)),
+        K::StringTable => ("Original-Sprachtabelle", "T", MINT),
         K::File => ("Datei", "D", MUTED),
         K::Container => ("Container", "C", MUTED),
     }
