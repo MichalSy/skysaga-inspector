@@ -1,6 +1,8 @@
 use skysaga_inspector::{
-    AssetKind, SourceKind, build_catalog,
-    original_locale::{Locale, OriginalLocales},
+    AssetKind, SourceKind,
+    bpc::Archive,
+    build_catalog,
+    original_locale::{Locale, OriginalLocales, text_id},
     quest_content::QuestContentIndex,
 };
 use std::path::PathBuf;
@@ -40,4 +42,85 @@ fn reads_quest_texts_in_all_nine_languages() {
         assert!(!q.title.contains('{'));
     }
     assert_ne!(read(Locale::De).title, read(Locale::En).title);
+
+    let german = QuestContentIndex::with_language(&catalog, &localized, Locale::De, None);
+    let crystal = catalog
+        .assets
+        .iter()
+        .find(|a| a.kind == AssetKind::Item && a.key == "CrystalGem")
+        .unwrap();
+    let item = german.item(crystal).unwrap();
+    assert_eq!(item.name, "Kristall");
+    assert_eq!(
+        item.name_key.as_deref(),
+        Some("RESOURCE_NAME_CrystalGem_NO_MATERIALS")
+    );
+    assert!(item.lore.is_some());
+    let crystal_quest = catalog
+        .assets
+        .iter()
+        .find(|a| {
+            a.kind == AssetKind::Quest
+                && a.source.kind == SourceKind::ReferenceBundle
+                && a.key == "Blacksmith_Find_Resource_Crystal_Rare"
+        })
+        .unwrap();
+    let quest = german.quest(crystal_quest).unwrap();
+    assert!(quest.title.contains("Kristall") && quest.title.contains('4'));
+    assert!(
+        quest
+            .description
+            .as_deref()
+            .is_some_and(|text| text.contains("Kristall"))
+    );
+    assert!(!quest.title.contains("CrystalGem"));
+    // Feste Stellen dienen nur als unabhängige Prüfpunkte, nicht als Laufzeitkonfiguration.
+    let mut items = Archive::open(&original.join("Client/Data/ResBank_0001.bpc")).unwrap();
+    let mut quests = Archive::open(&original.join("Client/Data/ResBank_0000.bpc")).unwrap();
+    let crystal_id = text_id("RESOURCE_NAME_CrystalGem_NO_MATERIALS");
+    for (locale, item_table, quest_table) in [
+        (Locale::En, 9950, 3251),
+        (Locale::De, 63, 3345),
+        (Locale::Es, 346, 3347),
+        (Locale::Fr, 10679, 3344),
+        (Locale::It, 5399, 3252),
+        (Locale::Ko, 10009, 3263),
+        (Locale::Pl, 736, 3255),
+        (Locale::Pt, 694, 3207),
+        (Locale::Ro, 64, 3273),
+    ] {
+        let actual = items
+            .read_text(item_table)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == crystal_id)
+            .unwrap();
+        assert_eq!(
+            localized.exact(locale, crystal_id),
+            Some(actual.text.trim()),
+            "Kristall {locale:?}"
+        );
+        let q = quests.read_text(quest_table).unwrap();
+        for row in q.iter().take(6) {
+            assert_eq!(
+                localized.exact(locale, row.id),
+                Some(row.text.trim()),
+                "Quest {locale:?}, Zeile {}",
+                row.row
+            );
+        }
+    }
+    let english = QuestContentIndex::with_language(&catalog, &localized, Locale::En, None);
+    let item_count = catalog
+        .assets
+        .iter()
+        .filter(|a| a.kind == AssetKind::Item)
+        .filter_map(|a| english.item(a))
+        .filter(|item| item.name_localized)
+        .count();
+    println!(
+        "{item_count} Gegenstände mit englischem Originalnamen; {} Sprachtext-IDs",
+        localized.ids().count()
+    );
+    assert!(item_count > 1500);
 }

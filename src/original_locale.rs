@@ -1,9 +1,19 @@
-//! Lokalisierung für den verifizierten BPC-Bestand des Builds 36731.
-use crate::{AssetKind, Catalog, REFERENCE_BUILD, bpc::Archive};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+//! Laufzeit-Zuordnung der Original-Sprachtabellen. Keine festen Bank-, Zeilen- oder Ressourcen-IDs.
+use crate::{
+    AssetKind, Catalog,
+    bpc::{Archive, TextRow},
 };
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::{Component, Path},
+};
+use whatlang::Lang;
+
+const MAX_TABLES: usize = 512;
+const MAX_FAMILIES: usize = 96;
+const MAX_ROWS: usize = 300_000;
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VARIANTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Locale {
@@ -17,57 +27,6 @@ pub enum Locale {
     Pt,
     Ro,
 }
-
-// Die Positionen bezeichnen verifizierte Tabellen in diesem Build, keine globalen Locale-Codes.
-// (Sprache, Questzeile in Bank 0000, UI-Bank, UI-Zeile).
-type Table = (usize, u64);
-const PROFILE: [(Locale, Table, (u8, Table)); 9] = [
-    (
-        Locale::En,
-        (3251, 0x781b8d807ac9013f),
-        (0, (3231, 0x721a8b7cd3127c0c)),
-    ),
-    (
-        Locale::De,
-        (3345, 0x204ab7544ad70843),
-        (0, (3223, 0xfceb8e0e55e2b57f)),
-    ),
-    (
-        Locale::Es,
-        (3347, 0x9364fbea4970572c),
-        (0, (3262, 0x4fc5c2b05645ea10)),
-    ),
-    (
-        Locale::Fr,
-        (3344, 0xd4ce8103e297a818),
-        (0, (3265, 0x086fb859fda21524)),
-    ),
-    (
-        Locale::It,
-        (3252, 0x3f401d8c647f5c8f),
-        (0, (3228, 0x35411b70cda421bc)),
-    ),
-    (
-        Locale::Ko,
-        (3263, 0x19c61b7b8a1140fd),
-        (0, (3233, 0x13c71d8723ca3dce)),
-    ),
-    (
-        Locale::Pl,
-        (3255, 0x965f7ef405db74b0),
-        (1, (4646, 0x9c5e7808ac000983)),
-    ),
-    (
-        Locale::Pt,
-        (3207, 0x61fef9fdfac5c8d6),
-        (0, (3196, 0x6bffff01531eb5e5)),
-    ),
-    (
-        Locale::Ro,
-        (3273, 0x3f8d8dd0bc7a96aa),
-        (0, (3346, 0x358c8b2c15a1eb99)),
-    ),
-];
 
 impl Locale {
     pub fn label(self) -> &'static str {
@@ -83,11 +42,26 @@ impl Locale {
             Self::Ro => "Rumänisch",
         }
     }
+    fn from_detected(lang: Lang) -> Option<Self> {
+        match lang {
+            Lang::Eng => Some(Self::En),
+            Lang::Deu => Some(Self::De),
+            Lang::Spa => Some(Self::Es),
+            Lang::Fra => Some(Self::Fr),
+            Lang::Ita => Some(Self::It),
+            Lang::Kor => Some(Self::Ko),
+            Lang::Pol => Some(Self::Pl),
+            Lang::Por => Some(Self::Pt),
+            Lang::Ron => Some(Self::Ro),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct OriginalLocales {
     tables: BTreeMap<Locale, HashMap<u32, String>>,
+    ids: BTreeSet<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,123 +70,145 @@ pub struct Localized<'a> {
     pub english_fallback: bool,
 }
 
+struct Family {
+    ids: Vec<u32>,
+    variants: Vec<Vec<String>>,
+}
+
 impl OriginalLocales {
     pub fn load(original: &Path, catalog: &Catalog) -> Self {
-        if catalog.build != Some(REFERENCE_BUILD) {
-            return Self::default();
-        }
-        let Some(path) = bank(catalog, 0) else {
+        let Ok(root) = original.canonicalize() else {
             return Self::default();
         };
-        let Ok(mut primary) = Archive::open(&original.join(path)) else {
-            return Self::default();
-        };
-        let mut secondary = bank(catalog, 1).and_then(|p| Archive::open(&original.join(p)).ok());
-        let Some(english) = profile_text(&mut primary, PROFILE[0].1) else {
-            return Self::default();
-        };
-        let ids: Vec<_> = english.iter().map(|r| r.id).collect();
-        if ids.len() != 2887
-            || ids.get(2242) != Some(&0xa8d9_7582)
-            || ids.get(2243) != Some(&0x4eb6_9835)
-            || ids.get(2484) != Some(&0xf547_86cd)
+        let mut banks: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for asset in catalog
+            .assets
+            .iter()
+            .filter(|a| a.kind == AssetKind::StringTable)
+            .take(MAX_TABLES)
         {
-            return Self::default();
+            let Some(row) = asset
+                .data
+                .as_ref()
+                .and_then(|v| v.get("row"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let relative = Path::new(&asset.source.path);
+            if relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+            {
+                banks.entry(&asset.source.path).or_default().insert(row);
+            }
         }
-        let ui_ids: Option<Vec<_>> = profile_text(&mut primary, PROFILE[0].2.1)
-            .filter(|rows| rows.len() == 3045)
-            .map(|rows| rows.into_iter().map(|r| r.id).collect());
-        let mut tables = BTreeMap::new();
-        for (locale, quest_table, (ui_bank, ui_table)) in PROFILE {
-            let rows = if locale == Locale::En {
-                english.clone()
-            } else {
-                let Some(rows) = profile_text(&mut primary, quest_table) else {
+        let mut families: HashMap<Vec<u32>, Vec<Vec<String>>> = HashMap::new();
+        let (mut total_rows, mut total_bytes) = (0usize, 0usize);
+        for (bank, rows) in banks {
+            let Ok(path) = root.join(bank).canonicalize() else {
+                continue;
+            };
+            if !path.starts_with(&root) {
+                continue;
+            };
+            let Ok(mut archive) = Archive::open(&path) else {
+                continue;
+            };
+            for row in rows {
+                let Ok(rows) = archive.read_text(row) else {
                     continue;
                 };
-                rows
-            };
-            if !rows.iter().map(|r| r.id).eq(ids.iter().copied()) {
-                continue;
-            }
-            let mut table = HashMap::new();
-            let mut ambiguous = HashSet::new();
-            for row in rows {
-                add_value(&mut table, &mut ambiguous, row.id, row.text);
-            }
-            if let Some(ui_ids) = &ui_ids {
-                let ui_rows = if ui_bank == 0 {
-                    profile_text(&mut primary, ui_table)
-                } else {
-                    secondary.as_mut().and_then(|b| profile_text(b, ui_table))
-                };
-                if let Some(rows) =
-                    ui_rows.filter(|rows| rows.iter().map(|r| r.id).eq(ui_ids.iter().copied()))
+                total_rows = total_rows.saturating_add(rows.len());
+                total_bytes = total_bytes.saturating_add(rows.iter().map(|r| r.text.len()).sum());
+                if total_rows > MAX_ROWS || total_bytes > MAX_TEXT_BYTES {
+                    break;
+                }
+                let (ids, mut texts): (Vec<_>, Vec<_>) = rows
+                    .into_iter()
+                    .map(|TextRow { id, text, .. }| (id, text))
+                    .unzip();
+                if ids.is_empty()
+                    || (!families.contains_key(&ids) && families.len() >= MAX_FAMILIES)
                 {
-                    for row in rows {
-                        add_value(&mut table, &mut ambiguous, row.id, row.text);
+                    continue;
+                };
+                texts.iter_mut().for_each(|t| {
+                    if t.trim().is_empty() {
+                        t.clear();
                     }
+                });
+                let variants = families.entry(ids).or_default();
+                if variants.len() < MAX_VARIANTS && !variants.contains(&texts) {
+                    variants.push(texts);
                 }
             }
-            tables.insert(locale, table);
         }
-        Self { tables }
+        let mut families: Vec<_> = families
+            .into_iter()
+            .map(|(ids, variants)| Family { ids, variants })
+            .collect();
+        families.sort_by(|a, b| {
+            b.ids
+                .len()
+                .cmp(&a.ids.len())
+                .then_with(|| a.ids.cmp(&b.ids))
+        });
+        Self::from_families(families)
+    }
+
+    fn from_families(families: Vec<Family>) -> Self {
+        let mut result = Self::default();
+        let mut ambiguous: BTreeMap<Locale, HashSet<u32>> = BTreeMap::new();
+        for Family { ids, variants } in families {
+            result.ids.extend(ids.iter().copied());
+            let labels = classify_family(&variants);
+            for (locale, pos) in labels {
+                let table = result.tables.entry(locale).or_default();
+                let conflicts = ambiguous.entry(locale).or_default();
+                for (&id, text) in ids.iter().zip(&variants[pos]) {
+                    add_value(table, conflicts, id, text);
+                }
+            }
+        }
+        result
     }
 
     pub fn available(&self) -> impl Iterator<Item = Locale> + '_ {
         self.tables.keys().copied()
     }
-
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ids.iter().copied()
+    }
+    pub fn contains_id(&self, id: u32) -> bool {
+        self.ids.contains(&id)
+    }
+    pub fn exact(&self, locale: Locale, id: u32) -> Option<&str> {
+        self.tables.get(&locale)?.get(&id).map(String::as_str)
+    }
     pub fn resolve(&self, locale: Locale, key: &str) -> Option<Localized<'_>> {
-        let id = text_id(key);
-        let get = |language| self.tables.get(&language)?.get(&id).map(String::as_str);
-        if let Some(text) = get(locale) {
+        self.resolve_id(locale, text_id(key))
+    }
+    pub fn resolve_id(&self, locale: Locale, id: u32) -> Option<Localized<'_>> {
+        if let Some(text) = self.exact(locale, id) {
             return Some(Localized {
                 text,
                 english_fallback: false,
             });
         }
         Some(Localized {
-            text: get(Locale::En)?,
+            text: self.exact(Locale::En, id)?,
             english_fallback: locale != Locale::En,
         })
     }
 }
 
-fn profile_text<R: std::io::Read + std::io::Seek>(
-    archive: &mut Archive<R>,
-    (row, id): Table,
-) -> Option<Vec<crate::bpc::TextRow>> {
-    (archive.entries.get(row)?.resource_id == id).then_some(())?;
-    archive.read_text(row).ok()
-}
-
-fn bank(catalog: &Catalog, bank: u8) -> Option<PathBuf> {
-    let filename = format!("ResBank_{bank:04}.bpc");
-    let candidates = [
-        Path::new("Client/Data").join(&filename),
-        Path::new("Data").join(&filename),
-    ];
-    let mut matches = catalog
-        .assets
-        .iter()
-        .filter(|a| a.kind == AssetKind::Container)
-        .map(|a| Path::new(&a.source.path))
-        .filter(|p| candidates.iter().any(|q| p == q));
-    let path = matches.next()?;
-    matches.next().is_none().then(|| path.to_owned())
-}
-
-fn add_value(
-    table: &mut HashMap<u32, String>,
-    ambiguous: &mut HashSet<u32>,
-    id: u32,
-    text: String,
-) {
+fn add_value(table: &mut HashMap<u32, String>, ambiguous: &mut HashSet<u32>, id: u32, text: &str) {
     let text = text.trim();
     if text.is_empty() || ambiguous.contains(&id) {
         return;
-    }
+    };
     if let Some(previous) = table.get(&id) {
         if previous != text {
             table.remove(&id);
@@ -223,8 +219,125 @@ fn add_value(
     }
 }
 
+fn sample(texts: &[String], baseline: Option<&[String]>) -> String {
+    let mut sample = String::new();
+    // Beim Vergleich keine Zeile überspringen: schwach übersetzte Tabellen können
+    // nur an wenigen Stellen von der englischen Vorlage abweichen.
+    let stride = if baseline.is_some() {
+        1
+    } else {
+        (texts.len() / 1000).max(1)
+    };
+    for (i, text) in texts.iter().enumerate().step_by(stride) {
+        if baseline.is_some_and(|b| b[i] == *text) {
+            continue;
+        };
+        let mut hidden = 0u32;
+        for c in text.chars().take(180) {
+            match c {
+                '{' | '<' => hidden += 1,
+                '}' | '>' => hidden = hidden.saturating_sub(1),
+                c if hidden == 0 && (c.is_alphabetic() || c.is_whitespace()) => sample.push(c),
+                _ => {}
+            }
+        }
+        sample.push(' ');
+        if sample.len() > 22_000 {
+            break;
+        };
+    }
+    sample
+}
+
+fn detect(text: &str) -> Option<(Locale, f64)> {
+    // Hangul bleibt selbst in sehr kurzen Teilübersetzungen eindeutig.
+    let hangul = text
+        .chars()
+        .filter(|&c| ('\u{ac00}'..='\u{d7af}').contains(&c))
+        .count();
+    if hangul >= 8 {
+        return Some((Locale::Ko, 1.0));
+    }
+    if text.chars().filter(|c| c.is_alphabetic()).count() < 28 {
+        return None;
+    };
+    let candidate = whatlang::detect(text)?;
+    let language = Locale::from_detected(candidate.lang())?;
+    (candidate.confidence() >= 0.25).then_some((language, candidate.confidence()))
+}
+
+fn classify_family(variants: &[Vec<String>]) -> BTreeMap<Locale, usize> {
+    let mut output = BTreeMap::new();
+    if variants.is_empty() {
+        return output;
+    };
+    let mut support = vec![0usize; variants.len()];
+    let korean: Vec<_> = variants
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .flat_map(|text| text.chars())
+                .filter(|&c| ('\u{ac00}'..='\u{d7af}').contains(&c))
+                .take(8)
+                .count()
+                == 8
+        })
+        .collect();
+    for r in 0..variants[0].len() {
+        let mut counts = HashMap::new();
+        for v in variants {
+            if !v[r].is_empty() {
+                *counts.entry(v[r].as_str()).or_insert(0usize) += 1;
+            }
+        }
+        for (pos, v) in variants.iter().enumerate() {
+            support[pos] += counts.get(v[r].as_str()).copied().unwrap_or(0);
+        }
+    }
+    let english = variants
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            if korean[idx] {
+                return None;
+            }
+            let (lang, confidence) = detect(&sample(v, None))?;
+            (lang == Locale::En).then_some((idx, confidence))
+        })
+        .max_by(|(a, ac), (b, bc)| support[*a].cmp(&support[*b]).then_with(|| ac.total_cmp(bc)))
+        .map(|(i, _)| i);
+    if let Some(idx) = english {
+        output.insert(Locale::En, idx);
+    }
+    let mut best: BTreeMap<Locale, (usize, f64)> = BTreeMap::new();
+    for (idx, v) in variants.iter().enumerate() {
+        if Some(idx) == english {
+            continue;
+        };
+        let probe = sample(v, english.map(|i| variants[i].as_slice()));
+        let guess = if korean[idx] {
+            Some((Locale::Ko, 1.0))
+        } else {
+            detect(&probe)
+        };
+        let Some((locale, confidence)) = guess else {
+            continue;
+        };
+        if locale == Locale::En && english.is_some() {
+            continue;
+        };
+        if best
+            .get(&locale)
+            .is_none_or(|(_, score)| confidence > *score)
+        {
+            best.insert(locale, (idx, confidence));
+        }
+    }
+    output.extend(best.into_iter().map(|(l, (i, _))| (l, i)));
+    output
+}
+
 /// Nichtkryptografische Spiel-ID: CRC-32, nicht reflektiert, Init und XOR-Out null.
-/// Der Eingabetext wird kleingeschrieben und in UTF-8 verarbeitet.
 pub fn text_id(key: &str) -> u32 {
     let mut crc = 0u32;
     for b in key.to_lowercase().bytes() {
@@ -256,14 +369,17 @@ mod tests {
         );
     }
     #[test]
-    fn falls_back_per_missing_key_to_english() {
+    fn falls_back_to_english_per_missing_key() {
         let id = text_id("fixture");
         let tables = BTreeMap::from([
             (Locale::En, HashMap::from([(id, "English".into())])),
             (Locale::De, HashMap::new()),
             (Locale::Fr, HashMap::from([(id, "Français".into())])),
         ]);
-        let texts = OriginalLocales { tables };
+        let texts = OriginalLocales {
+            tables,
+            ..Default::default()
+        };
         assert_eq!(
             texts.resolve(Locale::De, "fixture"),
             Some(Localized {

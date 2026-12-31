@@ -31,7 +31,12 @@ pub fn quest(ui: &mut egui::Ui, q: &QuestContent, references: &[Reference]) -> O
             })
             .take(12)
         {
-            let name = d::title(&r.target_key, r.target_kind);
+            let name = q
+                .objective_resource
+                .as_ref()
+                .filter(|(key, _)| key == &r.target_key)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| d::title(&r.target_key, r.target_kind));
             ui.horizontal_wrapped(|ui| {
                 d::small(ui, "Benötigt", d::MUTED);
                 if let [id] = r.target_ids.as_slice() {
@@ -155,7 +160,8 @@ pub fn item(ui: &mut egui::Ui, a: &ItemContent, kind: AssetKind) {
                 a.description.as_deref(),
                 a.description_key.as_deref(),
             );
-            if a.description.is_none() && a.description_key.is_none() {
+            text_field(ui, "Hintergrund", a.lore.as_deref(), a.lore_key.as_deref());
+            if a.description.is_none() && a.description_key.is_none() && a.lore.is_none() {
                 d::small(
                     ui,
                     "In dieser Quelle ist keine Spielbeschreibung belegt.",

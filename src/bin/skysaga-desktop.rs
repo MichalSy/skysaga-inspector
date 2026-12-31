@@ -10,6 +10,8 @@ mod original_text;
 mod preview;
 #[path = "inspector/story_view.rs"]
 mod story_view;
+#[path = "inspector/text_comparison.rs"]
+mod text_comparison;
 
 use design as d;
 use eframe::egui::{self, RichText, vec2};
@@ -72,9 +74,11 @@ impl Group {
         let image = asset.kind == K::File && preview::is_image_path(Path::new(&asset.source.path));
         let wav = loose_wav(asset);
         match self {
-            Self::All => !matches!(asset.kind, K::File | K::Container) || image || wav,
+            Self::All => {
+                !matches!(asset.kind, K::File | K::Container | K::TextEntry) || image || wav
+            }
             Self::Quests => matches!(asset.kind, K::Quest | K::QuestVendor),
-            Self::Texts => asset.kind == K::StringTable,
+            Self::Texts => asset.kind == K::TextEntry,
             Self::Entities => asset.kind == K::Entity,
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image,
@@ -235,6 +239,7 @@ impl Library {
                 None => (None, None),
             };
         let original_locales = OriginalLocales::load(Path::new(paths.original.trim()), &catalog);
+        text_comparison::append(&mut catalog, &original_locales);
         let language = if texts.is_some() {
             LanguageChoice::Custom
         } else if original_locales.available().any(|l| l == Locale::De) {
@@ -331,13 +336,20 @@ impl Library {
                 ),
                 None => (a.name.as_str(), "", ""),
             };
-            let title = if caption == a.name {
+            let title = if a.kind == K::TextEntry {
+                a.name.clone()
+            } else if caption == a.name {
                 d::title(caption, a.kind)
             } else {
                 caption.to_owned()
             };
+            let text_index = if a.kind == K::TextEntry {
+                text_comparison::search_body(a, &self.original_locales)
+            } else {
+                String::new()
+            };
             self.search_text
-                .push(format!("{title} {} {body} {objective}", a.key).to_lowercase());
+                .push(format!("{title} {} {body} {objective} {text_index}", a.key).to_lowercase());
             self.titles.push(title);
             self.content.push(view);
         }
@@ -364,6 +376,7 @@ struct Inspector {
     original_text: Option<original_text::Viewer>,
     preview_error: Option<String>,
     query: String,
+    text_keys_only: bool,
     group: Group,
     tab: Tab,
     visible: Vec<usize>,
@@ -492,6 +505,13 @@ impl Inspector {
             .extend(l.catalog.assets.iter().enumerate().filter_map(|(i, a)| {
                 (l.listed[i]
                     && self.group.matches(a)
+                    && (!self.text_keys_only
+                        || self.group != Group::Texts
+                        || a.data
+                            .as_ref()
+                            .and_then(|v| v.get("keys"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|keys| !keys.is_empty()))
                     && terms.iter().all(|term| l.search_text[i].contains(term)))
                 .then_some(i)
             }));
@@ -520,6 +540,9 @@ impl Inspector {
         self.picture_job = None;
         let Some(l) = &self.library else { return };
         let a = &l.catalog.assets[i];
+        if a.kind == K::TextEntry {
+            return;
+        }
         if a.kind == K::StringTable
             && let Some(row) = a
                 .data
@@ -736,6 +759,10 @@ impl Inspector {
                     }
                 }
             });
+            if self.group==Group::Texts && ui.checkbox(&mut self.text_keys_only,"Nur bekannte Schlüssel").changed() {
+                self.refresh_list();
+                next=self.visible.first().copied();
+            }
             d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
             ui.separator();
             let reset = std::mem::take(&mut self.reset_scroll);
@@ -807,6 +834,11 @@ impl Inspector {
             area.show(ui, |ui| {
                 match self.tab {
                     Tab::Overview => {
+                        if a.kind == K::TextEntry {
+                            let selected = match l.language { LanguageChoice::Original(locale)=>Some(locale), _=>None };
+                            text_comparison::show(ui,a,&l.original_locales,selected);
+                            return;
+                        }
                         if let Some(text) = &mut self.original_text { text.show(ui); return; }
                         if let Some(picture) = &self.picture { show_picture(ui, picture); }
                         else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
@@ -889,7 +921,11 @@ fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool 
         15.0,
         d::TEXT,
     );
-    let sub = format!("{}  /  {}", name, d::source(a.source.kind));
+    let sub = if a.kind == K::TextEntry {
+        format!("Text-ID 0x{}  /  Sprachvergleich", a.key)
+    } else {
+        format!("{}  /  {}", name, d::source(a.source.kind))
+    };
     line(
         &p,
         rect.min + vec2(55.0, 29.0),

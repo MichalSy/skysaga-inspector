@@ -131,7 +131,7 @@ fn print(out: &mut impl Write, options: Option<Options>) -> io::Result<()> {
         )?;
         writeln!(
             out,
-            "Original: Installations- oder Client-Verzeichnis. BPC-v6-Sprachtabellen werden bei Build 36731 katalogisiert."
+            "Original: Installations- oder Client-Verzeichnis. Lesbare BPC-v6-Sprachtabellen werden katalogisiert (gegen Build 36731 geprüft)."
         )?;
         writeln!(
             out,

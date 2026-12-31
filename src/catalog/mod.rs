@@ -55,9 +55,6 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
 }
 
 fn inventory_original_strings(catalog: &mut Catalog, original: &Path) {
-    if catalog.build != Some(REFERENCE_BUILD) {
-        return;
-    }
     let banks: Vec<_> = catalog
         .assets
         .iter()

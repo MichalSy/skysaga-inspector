@@ -50,6 +50,7 @@ pub enum AssetKind {
     AudioBank,
     AudioEvent,
     StringTable,
+    TextEntry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

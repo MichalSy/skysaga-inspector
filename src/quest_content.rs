@@ -64,6 +64,7 @@ pub struct QuestContent {
     pub description_key: Option<String>,
     pub lore: Option<String>,
     pub lore_key: Option<String>,
+    pub objective_resource: Option<(String, String)>,
     pub english_fallback: bool,
     /// Index im Referenzdatensatz, keine Protokoll-ID.
     pub index: Option<u64>,
@@ -84,10 +85,12 @@ pub struct ItemContent {
     /// Nutzertext oder technische Ressourcen-ID.
     pub name: String,
     pub name_localized: bool,
-    /// Nativer Textschlüssel, derzeit für Ressourcen nicht belegt.
+    /// Nativer Textschlüssel, wenn der Name aus einer Originaltabelle stammt.
     pub name_key: Option<String>,
     pub description: Option<String>,
     pub description_key: Option<String>,
+    pub lore: Option<String>,
+    pub lore_key: Option<String>,
     /// Index in GeoData.Resources, keine Protokoll-ID.
     pub index: Option<u64>,
     pub object_type: Option<String>,
@@ -174,7 +177,8 @@ impl<'a> QuestContentIndex<'a> {
                 ),
                 SourceKind::Original | SourceKind::LocalMedia => return None,
             };
-        let resource = asset
+        let mut english_fallback = false;
+        let objective_resource = asset
             .references
             .iter()
             .find(|r| {
@@ -183,21 +187,27 @@ impl<'a> QuestContentIndex<'a> {
                         .iter()
                         .any(|prefix| r.pointer.contains(prefix))
             })
-            .map(|r| r.target_key.replace('_', " "));
-        let mut english_fallback = false;
+            .map(|r| {
+                let display = self
+                    .item_name(&r.target_key)
+                    .map(|(_, text, fallback)| {
+                        english_fallback |= fallback;
+                        text
+                    })
+                    .unwrap_or_else(|| r.target_key.replace('_', " "));
+                (r.target_key.clone(), display)
+            });
+        let resource = objective_resource
+            .as_ref()
+            .map(|(_, display)| display.as_str());
         let mut render = |key: Option<&str>| {
             let (text, fallback) = self.translate(key?)?;
             english_fallback |= fallback;
-            Some(render_template(
-                &text,
-                required,
-                resource.as_deref(),
-                |nested| {
-                    let (text, fallback) = self.translate(nested)?;
-                    english_fallback |= fallback;
-                    Some(text)
-                },
-            ))
+            Some(render_template(&text, required, resource, |nested| {
+                let (text, fallback) = self.translate(nested)?;
+                english_fallback |= fallback;
+                Some(text)
+            }))
         };
         let title = render(title_key.as_deref()).filter(|s| !s.trim().is_empty());
         let description = render(description_key.as_deref());
@@ -216,6 +226,7 @@ impl<'a> QuestContentIndex<'a> {
             description_key,
             lore,
             lore_key,
+            objective_resource,
             english_fallback,
             index: data["Index"].as_u64(),
             job: field(data, "/Job"),
@@ -236,23 +247,59 @@ impl<'a> QuestContentIndex<'a> {
             return None;
         }
         let data = asset.data.as_ref().filter(|data| data.is_object())?;
-        let name = self
-            .localizations
-            .and_then(|loc| loc.get(&format!("item:{}", asset.key)));
+        let name = self.item_name(&asset.key);
         let description = self
             .localizations
-            .and_then(|loc| loc.get(&format!("item-description:{}", asset.key)));
+            .and_then(|l| l.get(&format!("item-description:{}", asset.key)))
+            .map(|s| (None, s.to_owned(), false))
+            .or_else(|| self.item_field(&asset.key, "DESCRIPTION"));
+        let lore = self.item_field(&asset.key, "LORE");
         Some(ItemContent {
-            name: name.unwrap_or(&asset.key).to_owned(),
+            name: name
+                .as_ref()
+                .map(|(_, text, _)| text.clone())
+                .unwrap_or_else(|| asset.key.clone()),
             name_localized: name.is_some(),
-            name_key: None,
-            description: description.map(str::to_owned),
-            description_key: None,
+            name_key: name.and_then(|(key, _, _)| key),
+            description: description.as_ref().map(|(_, text, _)| text.clone()),
+            description_key: description.and_then(|(key, _, _)| key),
+            lore: lore.as_ref().map(|(_, text, _)| text.clone()),
+            lore_key: lore.and_then(|(key, _, _)| key),
             index: data["Index"].as_u64(),
             object_type: field(data, "/ObjectType"),
             rarity: field(data, "/RarityLevel"),
             is_quest_item: data["IsQuestItem"].as_bool(),
         })
+    }
+
+    fn item_name(&self, resource: &str) -> Option<(Option<String>, String, bool)> {
+        self.localizations
+            .and_then(|l| l.get(&format!("item:{resource}")))
+            .map(|s| (None, s.to_owned(), false))
+            .or_else(|| self.item_field(resource, "NAME"))
+    }
+
+    fn item_field(&self, resource: &str, field: &str) -> Option<(Option<String>, String, bool)> {
+        let (original, locale) = self.original?;
+        let keys = resource_text_keys(resource, field);
+        // Erst beide Varianten in der gewählten Sprache; erst danach beide englischen Varianten.
+        for candidate in [locale, Locale::En] {
+            for key in &keys {
+                let Some(raw) = original.exact(candidate, crate::original_locale::text_id(key))
+                else {
+                    continue;
+                };
+                let display = if field == "NAME" {
+                    material_neutral_name(raw)
+                } else {
+                    clean_text(raw).trim().to_owned()
+                };
+                if !display.is_empty() {
+                    return Some((Some(key.clone()), display, candidate != locale));
+                }
+            }
+        }
+        None
     }
 
     fn translate(&self, key: &str) -> Option<(String, bool)> {
@@ -296,16 +343,41 @@ impl<'a> QuestContentIndex<'a> {
     }
 }
 
+pub fn resource_text_keys(resource: &str, field: &str) -> [String; 2] {
+    [
+        format!("RESOURCE_{field}_{resource}_NO_MATERIALS"),
+        format!("RESOURCE_{field}_{resource}"),
+    ]
+}
+
+fn clean_text(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c != char::from_u32(0x200b).unwrap() && c != char::from_u32(0xfeff).unwrap())
+        .collect()
+}
+
+fn material_neutral_name(text: &str) -> String {
+    let text = clean_text(text)
+        .replace("{primaryMaterialName}", "")
+        .replace("{secondaryMaterialName}", "");
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '-');
+    if text.contains('{') {
+        return String::new();
+    }
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+        .unwrap_or_default()
+}
+
 fn render_template(
     text: &str,
     required: Option<u64>,
     resource: Option<&str>,
     mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> String {
-    let clean: String = text
-        .chars()
-        .filter(|&c| c != char::from_u32(0x200b).unwrap() && c != char::from_u32(0xfeff).unwrap())
-        .collect();
+    let clean = clean_text(text);
     let mut display = String::new();
     let mut rest = clean.as_str();
     while let Some((prefix, tail)) = rest.split_once('{') {
