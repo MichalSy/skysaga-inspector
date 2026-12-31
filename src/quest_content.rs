@@ -7,6 +7,8 @@ use std::{collections::HashMap, fs, io, io::Read, path::Path};
 const MAX_LOCALIZATION_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REWARD_ENTRIES: usize = 256;
 const MAX_REWARD_DEPTH: usize = 16;
+pub(crate) const CHEST_LANDMARK_POINTER: &str =
+    "/PossessParams/DropInChests/ChestCheck/ChestInLandmark/BelongsToLandmark";
 
 /// Optionale Nutzerdatei: flaches JSON-Objekt mit exakten Schlüsseln und Textwerten.
 /// Kein Originalformat. Item-Texte können mit `item:<Ressourcen-ID>` und
@@ -200,14 +202,23 @@ impl<'a> QuestContentIndex<'a> {
         let resource = objective_resource
             .as_ref()
             .map(|(_, display)| display.as_str());
+        let landmark_key = (asset.source.kind == SourceKind::ReferenceBundle)
+            .then(|| self.chest_landmark_key(asset))
+            .flatten();
         let mut render = |key: Option<&str>| {
             let (text, fallback) = self.translate(key?)?;
             english_fallback |= fallback;
-            Some(render_template(&text, required, resource, |nested| {
-                let (text, fallback) = self.translate(nested)?;
-                english_fallback |= fallback;
-                Some(text)
-            }))
+            Some(render_template(
+                &text,
+                required,
+                resource,
+                landmark_key.as_deref(),
+                |nested| {
+                    let (text, fallback) = self.translate(nested)?;
+                    english_fallback |= fallback;
+                    Some(text)
+                },
+            ))
         };
         let title = render(title_key.as_deref()).filter(|s| !s.trim().is_empty());
         let description = render(description_key.as_deref());
@@ -302,6 +313,25 @@ impl<'a> QuestContentIndex<'a> {
         None
     }
 
+    fn chest_landmark_key(&self, quest: &Asset) -> Option<String> {
+        let origin = quest.source.pointer.as_deref()?;
+        let mut links = quest.references.iter().filter(|link| {
+            link.target_kind == AssetKind::Landmark
+                && link.pointer.strip_prefix(origin) == Some(CHEST_LANDMARK_POINTER)
+        });
+        let link = links.next()?;
+        if links.next().is_some() {
+            return None;
+        }
+        let landmark = self.target(link).1?;
+        if landmark.source.kind != SourceKind::ReferenceBundle
+            || landmark.source.build != quest.source.build
+        {
+            return None;
+        }
+        field(landmark.data.as_ref()?, "/NameStringID")
+    }
+
     fn translate(&self, key: &str) -> Option<(String, bool)> {
         if let Some(text) = self.localizations.and_then(|l| l.get(key)) {
             return Some((text.to_owned(), false));
@@ -375,12 +405,14 @@ fn render_template(
     text: &str,
     required: Option<u64>,
     resource: Option<&str>,
+    landmark_key: Option<&str>,
     resolve: impl FnMut(&str) -> Option<String>,
 ) -> String {
     let mut display = String::new();
     Template {
         required,
         resource,
+        landmark_key,
         resolve,
         remaining: 128,
     }
@@ -391,6 +423,7 @@ fn render_template(
 struct Template<'a, F> {
     required: Option<u64>,
     resource: Option<&'a str>,
+    landmark_key: Option<&'a str>,
     resolve: F,
     remaining: usize,
 }
@@ -425,7 +458,12 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
                     }
                 }
                 nested if depth < MAX_TEMPLATE_DEPTH && self.remaining > 0 => {
-                    if let Some(key) = nested.strip_prefix("string:") {
+                    let key = if nested == "landmark" {
+                        self.landmark_key
+                    } else {
+                        nested.strip_prefix("string:")
+                    };
+                    if let Some(key) = key {
                         self.remaining -= 1;
                         if let Some(value) = (self.resolve)(key) {
                             self.expand(&value, depth + 1, out);
@@ -552,20 +590,20 @@ mod tests {
 
     #[test]
     fn resolves_nested_text_keys_and_stops_cycles() {
-        let rendered =
-            render_template(
-                "Berge {string:TEST_MATERIAL} Erz.",
-                None,
-                None,
-                |key| match key {
-                    "TEST_MATERIAL" => Some("{string:TEST_COLOR}".into()),
-                    "TEST_COLOR" => Some("Schwarz".into()),
-                    _ => None,
-                },
-            );
+        let rendered = render_template(
+            "Berge {string:TEST_MATERIAL} Erz.",
+            None,
+            None,
+            None,
+            |key| match key {
+                "TEST_MATERIAL" => Some("{string:TEST_COLOR}".into()),
+                "TEST_COLOR" => Some("Schwarz".into()),
+                _ => None,
+            },
+        );
         assert_eq!(rendered, "Berge Schwarz Erz.");
         let mut calls = 0;
-        let value = render_template("{string:CYCLE}", None, None, |_| {
+        let value = render_template("{string:CYCLE}", None, None, None, |_| {
             calls += 1;
             Some("{string:CYCLE}".into())
         });
@@ -617,6 +655,45 @@ mod tests {
             assets,
             diagnostics: Vec::new(),
         }
+    }
+
+    #[test]
+    fn renders_only_a_resolved_localized_chest_landmark() {
+        use AssetKind::{Landmark, Quest};
+        use ReferenceStatus::{Missing, Resolved};
+        let loc = Localizations::parse(
+            br#"{"TEST_QUEST":"Ort: {landmark}.","TEST_LOCATION":"{string:TEST_NAME}","TEST_NAME":"Turm"}"#,
+        )
+        .unwrap();
+        let mut quest = asset(
+            "quest",
+            Quest,
+            json!({"ActionName": "Possess", "MeandrosInfo": {"Name": "TEST_QUEST"}}),
+        );
+        let landmark = asset("place", Landmark, json!({"NameStringID": "TEST_LOCATION"}));
+        edge(
+            &mut quest,
+            CHEST_LANDMARK_POINTER,
+            "place",
+            Landmark,
+            Resolved,
+        );
+        let mut catalog = catalog(vec![quest, landmark]);
+        let render = |catalog: &Catalog| {
+            QuestContentIndex::with_localizations(catalog, &loc)
+                .quest(&catalog.assets[0])
+                .unwrap()
+                .title
+        };
+        assert_eq!(render(&catalog), "Ort: Turm.");
+        catalog.assets[1].data = Some(json!({"NameStringID": "UNKNOWN_LOCATION"}));
+        assert_eq!(render(&catalog), "Ort: […].");
+        catalog.assets[1].data = Some(json!({"NameStringID": "TEST_LOCATION"}));
+        catalog.assets[0].references[0].status = Missing;
+        assert_eq!(render(&catalog), "Ort: […].");
+        catalog.assets[0].references[0].status = Resolved;
+        catalog.assets[0].references[0].pointer = "/unrelated/BelongsToLandmark".into();
+        assert_eq!(render(&catalog), "Ort: […].");
     }
 
     #[test]

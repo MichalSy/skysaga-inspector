@@ -151,7 +151,7 @@ impl<R: Read + Seek> Archive<R> {
         })
     }
 
-    pub fn read_payload(&mut self, row: usize) -> io::Result<Vec<u8>> {
+    fn checked_payload(&self, row: usize) -> io::Result<(Entry, u32, u32)> {
         let e = self
             .entries
             .get(row)
@@ -179,6 +179,27 @@ impl<R: Read + Seek> Archive<R> {
         {
             return Err(invalid("BPC-Nutzdaten außerhalb der erlaubten Grenzen"));
         }
+        Ok((e, stored, decoded))
+    }
+
+    /// Begrenzte Kopfprobe für die Inventur. Kein Ersatz für die vollständige zlib-Prüfung.
+    pub fn read_prefix(&mut self, row: usize, prefix: &mut [u8]) -> io::Result<()> {
+        let (e, stored, decoded) = self.checked_payload(row)?;
+        if prefix.len() > 512 || prefix.len() > decoded as usize {
+            return Err(invalid("BPC-Kopf liegt außerhalb der erlaubten Grenzen"));
+        }
+        self.input.seek(SeekFrom::Start(e.offset))?;
+        let mut input = (&mut self.input).take(u64::from(stored.min(4096)));
+        if e.compressed() {
+            let mut z = ZlibDecoder::new(BufReader::with_capacity(512, input));
+            z.read_exact(prefix)
+        } else {
+            input.read_exact(prefix)
+        }
+    }
+
+    pub fn read_payload(&mut self, row: usize) -> io::Result<Vec<u8>> {
+        let (e, stored, decoded) = self.checked_payload(row)?;
         self.input.seek(SeekFrom::Start(e.offset))?;
         let mut payload = Vec::new();
         let mut input = (&mut self.input).take(u64::from(stored));
@@ -321,6 +342,9 @@ mod tests {
     fn reads_both_index_placements() {
         for first in [false, true] {
             let mut pack = Archive::read(Cursor::new(fixture(first, 0))).unwrap();
+            let mut prefix = [0; 56];
+            pack.read_prefix(0, &mut prefix).unwrap();
+            assert_eq!(prefix.as_slice(), &pack.read_payload(0).unwrap()[..56]);
             let text = pack.read_text(0).unwrap();
             assert_eq!(text[0].id, 1234);
             assert_eq!(text[0].text, "Eine frei erfundene Quest");

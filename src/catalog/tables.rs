@@ -1,4 +1,5 @@
 use super::*;
+use crate::quest_content::CHEST_LANDMARK_POINTER;
 use AssetKind::*;
 
 const BUNDLE: SourceKind = SourceKind::ReferenceBundle;
@@ -19,6 +20,7 @@ enum Table {
     LootTable,
     LootList,
     RewardMail,
+    Landmark,
 }
 
 impl Table {
@@ -33,6 +35,7 @@ impl Table {
             Self::LootTable => LootTable,
             Self::LootList => LootList,
             Self::RewardMail => RewardMail,
+            Self::Landmark => Landmark,
         }
     }
 }
@@ -45,6 +48,7 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
         ("LootTables", Table::LootTable),
         ("LootLists", Table::LootList),
         ("RewardMail", Table::RewardMail),
+        ("SharedLandmarkDatas", Table::Landmark),
     ];
     const SOURCES: &[(SourceKind, &str, &[(&str, Table)])] = &[
         (BUNDLE, "Bundled/36731/GeoData.json", GEO_TABLES),
@@ -184,6 +188,7 @@ fn add(
                     ("/Chain/ChallengeToDisplayAwardsFrom", Quest),
                     ("/Chain/ChallengeToResetTo", Quest),
                     ("/PossessParams/ItemSpec/ItemSpec/ItemSpec/Resource", Item),
+                    (CHEST_LANDMARK_POINTER, Landmark),
                     (
                         "/CraftParams/ItemSpecFilter/ItemSpec/ItemSpec/Resource",
                         Item,
@@ -242,7 +247,7 @@ fn add(
             ],
         ),
         Table::RewardMail => refs.fields(&row, &[("/LootTable", LootTable)]),
-        Table::Entity => {}
+        Table::Entity | Table::Landmark => {}
     }
     if refs.limited {
         note(

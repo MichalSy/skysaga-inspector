@@ -20,12 +20,12 @@ SkySaga: Infinite Isles als Andenken erhalten und seine Spielwelt wieder erkundb
 Der Inspektor zeigt Spielinhalte, keine allgemeine Dateiliste. Die CLI kann den technischen Dateibestand weiterhin ausgeben. Quellen lassen sich manuell neu laden.
 
 - **Quests, Texte und Items:** Originale Questtexte und die meisten Itemnamen aus den Sprachtabellen. Im Kopf lässt sich die Spielsprache wechseln; bei fehlendem Text gilt der englische Ersatz pro Feld. Unter **Texte** stehen die belegten symbolischen Schlüssel links und alle verfügbaren Sprachfassungen rechts. Unbekannte Schlüssel werden nicht geraten, sondern als Text-ID dargestellt.
-- **Bilder:** Lose PNG-, JPEG- und WebP-Dateien werden angezeigt.
+- **Bilder:** Originale 2D-Texturen (BGRA und BC1/BC2/BC3) werden direkt aus den BPCs geladen. Dazu kommen lose PNG-, JPEG- und WebP-Dateien.
 - **Modelle und Animationen:** Räumliche Vorschau aus Voxelbelegung oder gemessener Begrenzungsbox sowie Informationen zu Animationsclips. Kein Originalmesh oder animiertes Rig.
 - **UI:** Farbproben und Stildefinitionen als Text; keine Ausführung von HTML oder Skripten.
 - **Sounds:** Wwise-Ereignisse und Bankzuordnungen aus dem Katalog; frei vorliegende kompatible WAV-Dateien mit Wellenform und Wiedergabe.
 
-Der Rust-Leser öffnet BPC v6 aus Build 36731 und lädt beim Start oder erneuten Laden die Texte direkt aus der Installation. Er gruppiert die Tabellen nach Text-IDs und erkennt Sprachen lokal aus ihren Inhalten statt aus fest eingetragenen Archivpositionen. Decoder für Originalgrafiken, Meshes und Sound fehlen noch. Details und Prüfbefehle stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).
+Der Rust-Leser öffnet BPC v6 und lädt beim Start oder erneuten Laden Texte und Texturköpfe direkt aus der Installation. Bildpixel werden bei Auswahl dekodiert. Decoder für Originalmeshes und Originalsound fehlen noch. Details stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).
 
 ### Bauen und starten
 

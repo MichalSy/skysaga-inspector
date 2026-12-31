@@ -1,11 +1,5 @@
-use eframe::egui::{self, Color32 as C, Painter, Rect, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Color32 as C, Painter, Rect, Shape, Stroke, pos2, vec2};
 use skysaga_inspector::original_locale::Locale;
-
-pub fn show(ui: &mut egui::Ui, locale: Locale) {
-    let (r, response) = ui.allocate_exact_size(vec2(26.0, 17.0), egui::Sense::hover());
-    paint(ui.painter(), r, Some(locale));
-    response.on_hover_text(locale.label());
-}
 
 pub fn paint(p: &Painter, r: Rect, locale: Option<Locale>) {
     let p = p.with_clip_rect(r);

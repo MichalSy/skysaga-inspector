@@ -21,7 +21,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
         diagnostics: Vec::new(),
     };
     inventory(&mut catalog, &original);
-    inventory_original_strings(&mut catalog, &original);
+    inventory_bpc_assets(&mut catalog, &original);
     if let Some(path) = reference {
         match root(path) {
             Ok(path) if catalog.build.is_none_or(|build| build == REFERENCE_BUILD) => {
@@ -54,7 +54,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
     Ok(catalog)
 }
 
-fn inventory_original_strings(catalog: &mut Catalog, original: &Path) {
+fn inventory_bpc_assets(catalog: &mut Catalog, original: &Path) {
     let banks: Vec<_> = catalog
         .assets
         .iter()
@@ -62,33 +62,86 @@ fn inventory_original_strings(catalog: &mut Catalog, original: &Path) {
         .map(|a| a.source.path.clone())
         .collect();
     for path in banks {
-        let Ok(pack) = bpc::Archive::open(&original.join(&path)) else {
+        let Ok(mut pack) = bpc::Archive::open(&original.join(&path)) else {
             continue;
         };
-        for entry in pack
+        let manifest_rows: Vec<_> = pack
             .entries
-            .into_iter()
-            .filter(|e| e.kind() == 4 && e.flags_known())
-        {
+            .iter()
+            .filter(|e| e.kind() == 42 && e.flags_known() && e.unpacked_size <= 2 * 1024 * 1024)
+            .map(|e| e.row)
+            .collect();
+        let names = match manifest_rows.as_slice() {
+            [row] => pack.read_payload(*row).ok(),
+            _ => None,
+        };
+        let bank = Path::new(&path)
+            .file_stem()
+            .and_then(|p| p.to_str())
+            .unwrap_or("BPC");
+        for row in 0..pack.entries.len() {
+            let entry = pack.entries[row];
+            if !entry.flags_known() || !matches!(entry.kind(), 0 | 4) {
+                continue;
+            }
             let mut origin = source(SourceKind::Original, &path, catalog.build);
             origin.pointer = Some(format!("/entries/{}", entry.row));
-            let bank = Path::new(&path)
-                .file_stem()
-                .and_then(|p| p.to_str())
-                .unwrap_or("BPC");
+            let (name, kind, data) = if entry.kind() == 0 {
+                let mut head = [0; 124];
+                if pack.read_prefix(row, &mut head).is_err() {
+                    continue;
+                }
+                let Ok(meta) = bpc_texture::metadata(&head) else {
+                    continue;
+                };
+                if !meta.supports_preview() {
+                    continue;
+                }
+                let name = names
+                    .as_deref()
+                    .and_then(|names| manifest_name(names, entry.name_offset));
+                (
+                    name.map(str::to_owned)
+                        .unwrap_or_else(|| format!("Textur {bank} · {}", entry.row)),
+                    AssetKind::BpcTexture,
+                    serde_json::json!({"row":entry.row,"resource_id":format!("{:016X}",entry.resource_id),"name":name,"width":meta.width,"height":meta.height,"format":meta.format,"levels":meta.levels}),
+                )
+            } else {
+                (
+                    format!("Sprachtabelle {bank} · {}", entry.row),
+                    AssetKind::StringTable,
+                    serde_json::json!({"row":entry.row,"payload_size":entry.unpacked_size}),
+                )
+            };
+            let prefix = if kind == AssetKind::BpcTexture {
+                "bpc-texture"
+            } else {
+                "bpc-text"
+            };
             catalog.assets.push(Asset {
-                id: format!("bpc-text:{path}:{}", entry.row),
+                id: format!("{prefix}:{path}:{}", entry.row),
                 key: format!("{bank}:{}", entry.row),
-                name: format!("Sprachtabelle {bank} · {}", entry.row),
-                kind: AssetKind::StringTable,
+                name,
+                kind,
                 status: AssetStatus::Metadata,
                 source: origin,
                 references: Vec::new(),
-                data: Some(serde_json::json!({"row":entry.row,"payload_size":entry.unpacked_size})),
+                data: Some(data),
                 size_bytes: Some(u64::from(entry.stored_size())),
             });
         }
     }
+}
+
+fn manifest_name(names: &[u8], offset: i32) -> Option<&str> {
+    let start = usize::try_from(offset).ok()?;
+    if start > 0 && names.get(start - 1).copied() != Some(0) {
+        return None;
+    }
+    let bytes = names.get(start..)?;
+    let end = bytes.iter().take(513).position(|&b| b == 0)?;
+    let text = std::str::from_utf8(&bytes[..end]).ok()?;
+    (!text.trim().is_empty() && !text.chars().any(char::is_control)).then_some(text)
 }
 
 fn root(path: &Path) -> io::Result<PathBuf> {

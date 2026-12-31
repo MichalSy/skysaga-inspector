@@ -83,7 +83,7 @@ impl Group {
             Self::Texts => asset.kind == K::TextEntry,
             Self::Entities => asset.kind == K::Entity,
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
-            Self::Images => image,
+            Self::Images => image || asset.kind == K::BpcTexture,
             Self::Models => matches!(asset.kind, K::Model | K::Animation),
             Self::Interface => asset.kind == K::UiStyle,
             Self::Sounds => wav || matches!(asset.kind, K::AudioBank | K::AudioEvent),
@@ -369,9 +369,16 @@ impl Library {
 struct Picture {
     texture: egui::TextureHandle,
     file: String,
-    local_collection: bool,
+    origin: PictureOrigin,
+    alpha: bool,
 }
-type ImageResult = Result<Option<(preview::Preview, bool)>, String>;
+#[derive(Clone, Copy)]
+enum PictureOrigin {
+    Loose,
+    Collection,
+    OriginalTexture,
+}
+type ImageResult = Result<Option<(preview::Preview, PictureOrigin)>, String>;
 type ImageJob = Receiver<ImageResult>;
 
 #[derive(Default)]
@@ -491,12 +498,14 @@ impl Inspector {
             if let Some(result) = result {
                 self.picture_job = None;
                 match result {
-                    Ok(Some((image, local_collection))) => {
+                    Ok(Some((image, origin))) => {
                         let file = image.relative_path.to_string_lossy().into_owned();
+                        let alpha = image.image.pixels.iter().any(|p| p.a() < 255);
                         self.picture = Some(Picture {
                             texture: image.load_texture(ctx),
                             file,
-                            local_collection,
+                            origin,
+                            alpha,
                         });
                     }
                     Ok(None) => {}
@@ -582,7 +591,17 @@ impl Inspector {
         let loose_image = l.paths.media_root(a.source.kind).is_some()
             && a.kind == K::File
             && preview::is_image_path(Path::new(&a.source.path));
-        if !loose_image && (a.data.is_none() || l.paths.images().is_none()) {
+        let original = if a.kind == K::BpcTexture {
+            a.data.as_ref().and_then(|v| {
+                Some((
+                    usize::try_from(v.get("row")?.as_u64()?).ok()?,
+                    u64::from_str_radix(v.get("resource_id")?.as_str()?, 16).ok()?,
+                ))
+            })
+        } else {
+            None
+        };
+        if original.is_none() && !loose_image && (a.data.is_none() || l.paths.images().is_none()) {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -592,12 +611,17 @@ impl Inspector {
         let source_kind = a.source.kind;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = if loose_image && let Some(root) = paths.media_root(source_kind) {
+            let result = if let Some((row, id)) = original
+                && let Some(root) = paths.media_root(source_kind)
+            {
+                preview::Preview::load_original_texture(root, Path::new(&path), row, id)
+                    .map(|picture| Some((picture, PictureOrigin::OriginalTexture)))
+            } else if loose_image && let Some(root) = paths.media_root(source_kind) {
                 preview::Preview::load_local(root, Path::new(&path))
-                    .map(|picture| Some((picture, false)))
+                    .map(|picture| Some((picture, PictureOrigin::Loose)))
             } else if let Some(root) = paths.images() {
                 preview::Preview::load_collection(root, &key, &name)
-                    .map(|picture| Some((picture, true)))
+                    .map(|picture| Some((picture, PictureOrigin::Collection)))
             } else {
                 Ok(None)
             };
@@ -785,53 +809,103 @@ impl Inspector {
     fn list(&mut self, ctx: &egui::Context) {
         let mut next = None;
         let mut category_changed = false;
-        egui::SidePanel::left("library").resizable(false).exact_width(350.0).frame(egui::Frame::new().fill(d::PANEL).inner_margin(egui::Margin::symmetric(12, 12))).show(ctx, |ui| {
-            ui.label(RichText::new("Bibliothek").size(21.0).strong());
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 38.0).max(150.0);
-                let changed = ui.add_sized([w, 32.0], egui::TextEdit::singleline(&mut self.query).hint_text("Name, Text oder ID suchen")).changed();
-                if ui.add_enabled(!self.query.is_empty(), egui::Button::new("X")).on_hover_text("Suche leeren").clicked() { self.query.clear(); self.refresh_list(); }
-                else if changed { self.refresh_list(); }
-            });
-            let counts = self.library.as_ref().map(|l| l.counts).unwrap_or_default();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                for (n, group) in Group::ALL.into_iter().enumerate() {
-                    let label = format!("{} {}", group.label(), counts[n]);
-                    if ui.selectable_label(self.group == group, label).clicked() && self.group != group {
-                        self.group = group;
+        egui::SidePanel::left("library")
+            .resizable(false)
+            .exact_width(350.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(d::PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Bibliothek").size(21.0).strong());
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 38.0).max(150.0);
+                    let changed = ui
+                        .add_sized(
+                            [w, 32.0],
+                            egui::TextEdit::singleline(&mut self.query)
+                                .hint_text("Name, Text oder ID suchen"),
+                        )
+                        .changed();
+                    if ui
+                        .add_enabled(!self.query.is_empty(), egui::Button::new("X"))
+                        .on_hover_text("Suche leeren")
+                        .clicked()
+                    {
+                        self.query.clear();
                         self.refresh_list();
-                        category_changed = true;
-                        next = self.visible.first().copied();
-                    }
-                }
-            });
-            if self.group==Group::Texts && ui.checkbox(&mut self.text_keys_only,"Nur bekannte Schlüssel").changed() {
-                self.refresh_list();
-                next=self.visible.first().copied();
-            }
-            d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
-            ui.separator();
-            let reset = std::mem::take(&mut self.reset_scroll);
-            let scroll_offset = self.scroll_offset.take();
-            let Some(l) = &self.library else { return };
-            let height = ui.available_height().max(1.0);
-            if self.visible.is_empty() {
-                d::small(ui, if self.group == Group::Images && self.query.is_empty() { "Keine losen Bilddateien gefunden. Die Spielcontainer sind noch nicht lesbar." } else { "Keine Treffer. Ändere den Suchtext oder die Kategorie." }, d::MUTED);
-            }
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut area = egui::ScrollArea::vertical().id_salt("fixed-asset-list").auto_shrink([false, false]).max_height(height)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
-                if reset || scroll_offset.is_some() { area = area.vertical_scroll_offset(scroll_offset.unwrap_or(0.0)); }
-                area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
-                    for row in rows {
-                        let i = self.visible[row];
-                        if asset_row(ui, &l.catalog.assets[i], &l.titles[i], self.selected == Some(i)) { next = Some(i); }
+                    } else if changed {
+                        self.refresh_list();
                     }
                 });
+                let counts = self.library.as_ref().map(|l| l.counts).unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                    for (n, group) in Group::ALL.into_iter().enumerate() {
+                        let label = format!("{} {}", group.label(), counts[n]);
+                        if ui.selectable_label(self.group == group, label).clicked()
+                            && self.group != group
+                        {
+                            self.group = group;
+                            self.refresh_list();
+                            category_changed = true;
+                            next = self.visible.first().copied();
+                        }
+                    }
+                });
+                if self.group == Group::Texts
+                    && ui
+                        .checkbox(&mut self.text_keys_only, "Nur bekannte Schlüssel")
+                        .changed()
+                {
+                    self.refresh_list();
+                    next = self.visible.first().copied();
+                }
+                d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
+                ui.separator();
+                let reset = std::mem::take(&mut self.reset_scroll);
+                let scroll_offset = self.scroll_offset.take();
+                let Some(l) = &self.library else { return };
+                let height = ui.available_height().max(1.0);
+                if self.visible.is_empty() {
+                    d::small(
+                        ui,
+                        if self.group == Group::Images && self.query.is_empty() {
+                            "Keine unterstützten Bilder gefunden."
+                        } else {
+                            "Keine Treffer. Ändere den Suchtext oder die Kategorie."
+                        },
+                        d::MUTED,
+                    );
+                }
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt("fixed-asset-list")
+                        .auto_shrink([false, false])
+                        .max_height(height)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        );
+                    if reset || scroll_offset.is_some() {
+                        area = area.vertical_scroll_offset(scroll_offset.unwrap_or(0.0));
+                    }
+                    area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
+                        for row in rows {
+                            let i = self.visible[row];
+                            if asset_row(
+                                ui,
+                                &l.catalog.assets[i],
+                                &l.titles[i],
+                                self.selected == Some(i),
+                            ) {
+                                next = Some(i);
+                            }
+                        }
+                    });
+                });
             });
-        });
         if let Some(i) = next {
             self.select(i, true, ctx);
         } else if category_changed {
@@ -850,7 +924,7 @@ impl Inspector {
             let Some((l, index)) = self.library.as_ref().zip(self.selected) else {
                 ui.heading(if self.library.is_some() { "Keine Auswahl" } else { "Spielwelt durchsuchen" });
                 let hint = if self.library.is_none() { "Lade eine lokale Installation, um ihre Daten zu durchsuchen." }
-                    else if self.group == Group::Images { "Diese Installation enthält keine losen Bilder in den unterstützten Formaten." }
+                    else if self.group == Group::Images { "Keine unterstützten Bilder gefunden." }
                     else { "Wähle links eine Kategorie oder ändere den Suchtext." };
                 d::small(ui, hint, d::MUTED);
                 if ui.button("Quellen öffnen").clicked() { self.settings_open = true; }
@@ -871,7 +945,7 @@ impl Inspector {
             }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
-                if a.kind != K::TextEntry {
+                if a.kind != K::TextEntry && !Group::Images.matches(a) {
                     ui.selectable_value(&mut self.tab, Tab::Links, format!("Verknüpfungen ({})", a.references.len()));
                 }
                 ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
@@ -903,13 +977,14 @@ impl Inspector {
                         };
                         if let Some(audio) = &mut self.audio { audio.ui(ui); }
                         else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
-                        else if l.content[index].is_none() && self.picture.is_none() && a.data.is_some() {
+                        else if l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
                             d::graph(ui, a);
                             d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);
                         } else if l.content[index].is_none() && self.picture.is_none() && self.picture_job.is_none() && Group::Images.matches(a) {
                             ui.label(RichText::new("Keine Bildvorschau").size(21.0));
                         }
                         if let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
+                        if Group::Images.matches(a) { return; }
                         ui.add_space(10.0);
                         ui.label(RichText::new("Direkte Beziehungen").size(19.0).strong());
                         let direct = links(ui, a.references.iter().take(4), l);
@@ -975,7 +1050,16 @@ fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool 
         15.0,
         d::TEXT,
     );
-    let sub = if a.kind == K::TextEntry {
+    let sub = if a.kind == K::BpcTexture {
+        match a
+            .data
+            .as_ref()
+            .and_then(|v| Some((v.get("width")?.as_u64()?, v.get("height")?.as_u64()?)))
+        {
+            Some((w, h)) => format!("{w} × {h}  /  Originaltextur"),
+            None => "Originaltextur".into(),
+        }
+    } else if a.kind == K::TextEntry {
         format!("Text-ID 0x{}", a.key)
     } else {
         format!("{}  /  {}", name, d::source(a.source.kind))
@@ -1012,8 +1096,8 @@ fn line(
 
 fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
     let [w, h] = picture.texture.size();
-    let bounds = vec2(ui.available_width() - 26.0, 410.0);
-    let scale = (bounds.x / w as f32).min(bounds.y / h as f32).min(3.0);
+    let bounds = vec2((ui.available_width() - 26.0).max(1.0), 460.0);
+    let scale = (bounds.x / w as f32).min(bounds.y / h as f32).min(4.0);
     egui::Frame::new()
         .fill(d::CARD)
         .corner_radius(12)
@@ -1021,20 +1105,37 @@ fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
         .show(ui, |ui| {
             ui.set_min_width(bounds.x);
             ui.vertical_centered(|ui| {
-                ui.image((
+                let size = vec2(w as f32 * scale, h as f32 * scale);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let p = ui.painter_at(rect);
+                if picture.alpha {
+                    let cell = 14.0;
+                    for row in 0..(rect.height() / cell).ceil() as usize {
+                        for col in 0..(rect.width() / cell).ceil() as usize {
+                            let pos = rect.min + vec2(col as f32 * cell, row as f32 * cell);
+                            let tile =
+                                egui::Rect::from_min_size(pos, vec2(cell, cell)).intersect(rect);
+                            let gray = if (row + col) % 2 == 0 { 61 } else { 88 };
+                            p.rect_filled(tile, 0.0, egui::Color32::from_gray(gray));
+                        }
+                    }
+                }
+                p.image(
                     picture.texture.id(),
-                    vec2(w as f32 * scale, h as f32 * scale),
-                ));
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
             });
         });
     d::small(
         ui,
         format!(
             "{}  /  {}  /  {w} x {h}",
-            if picture.local_collection {
-                "Lokale Bildzuordnung"
-            } else {
-                "Bilddatei"
+            match picture.origin {
+                PictureOrigin::Collection => "Lokale Bildzuordnung",
+                PictureOrigin::Loose => "Bilddatei",
+                PictureOrigin::OriginalTexture => "Originaltextur",
             },
             picture.file
         ),

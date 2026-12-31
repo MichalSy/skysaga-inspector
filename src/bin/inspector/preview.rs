@@ -1,4 +1,4 @@
-//! Read-only previews for loose images. No archives or protected formats are decoded.
+//! Read-only previews for loose images and validated BPC textures.
 //! Path checks are for user-selected local directories, not a sandbox for directories
 //! a hostile process can mutate concurrently. Portable std path checks and open are not atomic.
 
@@ -78,6 +78,34 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 impl Preview {
+    pub fn load_original_texture(
+        root: &Path,
+        relative: &Path,
+        row: usize,
+        resource_id: u64,
+    ) -> Result<Self, PreviewError> {
+        let (path, _) = checked_file(&canonical_root(root)?, relative)?;
+        let mut archive = skysaga_inspector::bpc::Archive::open(&path)?;
+        if archive
+            .entries
+            .get(row)
+            .is_none_or(|entry| entry.kind() != 0 || entry.resource_id != resource_id)
+        {
+            return Err(PreviewError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Texturindex geändert; Katalog neu laden",
+            )));
+        }
+        let texture = skysaga_inspector::bpc_texture::decode(&archive.read_payload(row)?)?;
+        Ok(Self {
+            relative_path: relative.to_owned(),
+            image: egui::ColorImage::from_rgba_unmultiplied(
+                [texture.width as usize, texture.height as usize],
+                &texture.rgba,
+            ),
+        })
+    }
+
     /// Loads a loose local image from a path relative to the selected directory.
     pub fn load_local(root: &Path, relative: &Path) -> Result<Self, PreviewError> {
         if !is_image_path(relative) {

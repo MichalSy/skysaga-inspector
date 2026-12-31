@@ -1,5 +1,6 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
 pub mod bpc;
+pub mod bpc_texture;
 mod catalog;
 pub mod original_locale;
 pub mod quest_content;
@@ -51,6 +52,8 @@ pub enum AssetKind {
     AudioEvent,
     StringTable,
     TextEntry,
+    BpcTexture,
+    Landmark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

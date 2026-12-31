@@ -52,6 +52,8 @@ pub fn kind(k: K) -> (&'static str, &'static str, C) {
         K::AudioEvent => ("Soundereignis", "S", C::from_rgb(117, 218, 179)),
         K::StringTable => ("Original-Sprachtabelle", "T", MINT),
         K::TextEntry => ("Textschlüssel", "T", MINT),
+        K::BpcTexture => ("Originaltextur", "B", MINT),
+        K::Landmark => ("Schauplatz", "O", C::from_rgb(142, 194, 255)),
         K::File => ("Datei", "D", MUTED),
         K::Container => ("Container", "C", MUTED),
     }
@@ -73,6 +75,7 @@ pub fn reference_label(r: &Reference) -> &'static str {
         "ChallengeToResetTo" => "Rücksetzpunkt",
         "LootTable" | "LootList" | "MailReward" => "Belohnung / Beute",
         "HandInToNpc" | "NPC" => "Quest-NPC",
+        "BelongsToLandmark" | "Landmark" => "Schauplatz",
         "EntityBlueprint" => "Entitätsvorlage",
         "Resource" => "Gegenstand / Ressource",
         "Entity" => "Entität",
