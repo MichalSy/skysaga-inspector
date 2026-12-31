@@ -1,4 +1,5 @@
 //! Lesbare Ansichten für Quest- und Ressourcen-Metadaten aus Build 36731.
+use crate::original_locale::{Locale, OriginalLocales};
 use crate::{Asset, AssetKind, Catalog, REFERENCE_BUILD, Reference, ReferenceStatus, SourceKind};
 use serde_json::Value;
 use std::{collections::HashMap, fs, io, io::Read, path::Path};
@@ -63,6 +64,7 @@ pub struct QuestContent {
     pub description_key: Option<String>,
     pub lore: Option<String>,
     pub lore_key: Option<String>,
+    pub english_fallback: bool,
     /// Index im Referenzdatensatz, keine Protokoll-ID.
     pub index: Option<u64>,
     pub job: Option<String>,
@@ -108,6 +110,7 @@ pub struct RewardContent {
 pub struct QuestContentIndex<'a> {
     by_id: HashMap<&'a str, Option<&'a Asset>>,
     localizations: Option<&'a Localizations>,
+    original: Option<(&'a OriginalLocales, Locale)>,
 }
 
 impl<'a> QuestContentIndex<'a> {
@@ -122,12 +125,26 @@ impl<'a> QuestContentIndex<'a> {
         Self {
             by_id,
             localizations: None,
+            original: None,
         }
     }
 
     pub fn with_localizations(catalog: &'a Catalog, localizations: &'a Localizations) -> Self {
         Self {
             localizations: Some(localizations),
+            ..Self::new(catalog)
+        }
+    }
+
+    pub fn with_language(
+        catalog: &'a Catalog,
+        original: &'a OriginalLocales,
+        locale: Locale,
+        localizations: Option<&'a Localizations>,
+    ) -> Self {
+        Self {
+            original: Some((original, locale)),
+            localizations,
             ..Self::new(catalog)
         }
     }
@@ -157,7 +174,34 @@ impl<'a> QuestContentIndex<'a> {
                 ),
                 SourceKind::Original | SourceKind::LocalMedia => return None,
             };
-        let title = self.translate(title_key.as_deref());
+        let resource = asset
+            .references
+            .iter()
+            .find(|r| {
+                matches!(r.target_kind, AssetKind::Item | AssetKind::Resource)
+                    && ["/CraftParams/", "/PossessParams/", "/EquipParams/"]
+                        .iter()
+                        .any(|prefix| r.pointer.contains(prefix))
+            })
+            .map(|r| r.target_key.replace('_', " "));
+        let mut english_fallback = false;
+        let mut render = |key: Option<&str>| {
+            let (text, fallback) = self.translate(key?)?;
+            english_fallback |= fallback;
+            Some(render_template(
+                &text,
+                required,
+                resource.as_deref(),
+                |nested| {
+                    let (text, fallback) = self.translate(nested)?;
+                    english_fallback |= fallback;
+                    Some(text)
+                },
+            ))
+        };
+        let title = render(title_key.as_deref()).filter(|s| !s.trim().is_empty());
+        let description = render(description_key.as_deref());
+        let lore = render(lore_key.as_deref());
         let mut walk = RewardWalk {
             index: self,
             rewards: Vec::new(),
@@ -168,10 +212,11 @@ impl<'a> QuestContentIndex<'a> {
             title_localized: title.is_some(),
             title: title.unwrap_or_else(|| asset.key.clone()),
             title_key,
-            description: self.translate(description_key.as_deref()),
+            description,
             description_key,
-            lore: self.translate(lore_key.as_deref()),
+            lore,
             lore_key,
+            english_fallback,
             index: data["Index"].as_u64(),
             job: field(data, "/Job"),
             objective: objective(action.as_deref(), required),
@@ -210,8 +255,16 @@ impl<'a> QuestContentIndex<'a> {
         })
     }
 
-    fn translate(&self, key: Option<&str>) -> Option<String> {
-        self.localizations?.get(key?).map(str::to_owned)
+    fn translate(&self, key: &str) -> Option<(String, bool)> {
+        if let Some(text) = self.localizations.and_then(|l| l.get(key)) {
+            return Some((text.to_owned(), false));
+        }
+        let (original, locale) = self.original?;
+        let localized = original.resolve(locale, key)?;
+        Some((
+            localized.text.to_owned(),
+            localized.english_fallback || (self.localizations.is_some() && locale == Locale::En),
+        ))
     }
 
     fn target(&self, reference: &Reference) -> (ReferenceStatus, Option<&'a Asset>) {
@@ -241,6 +294,39 @@ impl<'a> QuestContentIndex<'a> {
             _ => (Missing, None),
         }
     }
+}
+
+fn render_template(
+    text: &str,
+    required: Option<u64>,
+    resource: Option<&str>,
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|&c| c != char::from_u32(0x200b).unwrap() && c != char::from_u32(0xfeff).unwrap())
+        .collect();
+    let mut display = String::new();
+    let mut rest = clean.as_str();
+    while let Some((prefix, tail)) = rest.split_once('{') {
+        let Some((token, after)) = tail.split_once('}') else {
+            break;
+        };
+        display.push_str(prefix);
+        let replacement = match token {
+            "required" => required.map(|n| n.to_string()),
+            "resource" => resource.map(str::to_owned),
+            key => key.strip_prefix("string:").and_then(&mut resolve),
+        };
+        if let Some(value) = replacement {
+            display.push_str(&value);
+        } else {
+            display.push_str("[…]");
+        }
+        rest = after;
+    }
+    display.push_str(rest);
+    display.trim().to_owned()
 }
 
 fn field(data: &Value, pointer: &str) -> Option<String> {

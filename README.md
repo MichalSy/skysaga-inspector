@@ -19,13 +19,13 @@ SkySaga: Infinite Isles als Andenken erhalten und seine Spielwelt wieder erkundb
 
 Der Inspektor zeigt Spielinhalte, keine allgemeine Dateiliste. Die CLI kann den technischen Dateibestand weiterhin ausgeben. Quellen lassen sich manuell neu laden.
 
-- **Quests, Texte und Items:** Aufgaben, Erfahrungspunkte, anklickbare Belohnungen und Sprachschlüssel. Eine Originalübersetzungstabelle liegt in den geprüften Quellen nicht lesbar vor.
+- **Quests, Texte und Items:** Originale Questtitel, Beschreibungen und Hintergrundtexte. Im Kopf lässt sich die Spielsprache wechseln. Wenn in der gewählten Sprache ein Text fehlt, erscheint für dieses Feld die englische Fassung. Dazu kommen Questziele, Erfahrungspunkte und anklickbare Belohnungen.
 - **Bilder:** Lose PNG-, JPEG- und WebP-Dateien werden angezeigt.
 - **Modelle und Animationen:** Räumliche Vorschau aus Voxelbelegung oder gemessener Begrenzungsbox sowie Informationen zu Animationsclips. Kein Originalmesh oder animiertes Rig.
 - **UI:** Farbproben und Stildefinitionen als Text; keine Ausführung von HTML oder Skripten.
 - **Sounds:** Wwise-Ereignisse und Bankzuordnungen aus dem Katalog; frei vorliegende kompatible WAV-Dateien mit Wellenform und Wiedergabe.
 
-Der Rust-Leser öffnet BPC v6 aus Build 36731 lesend und dekodiert belegte Original-Sprachtabellen. Die automatische Zuordnung dieser Texte zu Questschlüsseln und Sprachen sowie Decoder für Originalgrafiken, Meshes und Sound fehlen noch. Der technische Aufbau und lokale Prüfbefehle stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).
+Der Rust-Leser öffnet BPC v6 aus Build 36731 und ordnet Originaltexte für neun Sprachen den Questschlüsseln zu. Decoder für Originalgrafiken, Meshes und Sound fehlen noch. Der technische Aufbau und lokale Prüfbefehle stehen in der [BPC-Formatdokumentation](docs/BPC-36731.md).
 
 ### Bauen und starten
 
@@ -39,7 +39,7 @@ cargo run --locked --features desktop --bin skysaga-desktop
 
 Im Fenster den eigenen Spielordner angeben (der Ordner, der `Client/` enthält). Für Quest-, NPC- und Item-Daten zusätzlich den lokalen C#-Referenzordner angeben, der `Bundled/` und `Servers/` enthält. Beide Quellen bleiben separat.
 
-Unter **Quellen verwalten** kannst du einen zusätzlich freigegebenen, flachen Medienordner mit Bildern und WAVs eintragen. Ein eindeutiges Bild mit passendem Asset-Namen wird außerdem als lokale Zuordnung am Datensatz gezeigt. Eigene Übersetzungen funktionieren über eine flache JSON-Datei (Schlüssel auf Text); verwende dafür die sichtbaren Questschlüssel oder `item:<Ressourcen-ID>` und `item-description:<Ressourcen-ID>` für Items. Das ist ein Inspektorformat, kein Originalformat. Ein vollständig erfundenes Beispiel findest du in der [Demo](examples/demo/README.md).
+Unter **Quellen verwalten** kannst du einen zusätzlich freigegebenen, flachen Medienordner mit Bildern und WAVs eintragen. Ein eindeutiges Bild mit passendem Asset-Namen wird außerdem als lokale Zuordnung am Datensatz gezeigt. Eigene Übersetzungen funktionieren über eine flache JSON-Datei (Schlüssel auf Text) und die Auswahl **Eigene Übersetzung**. Questschlüssel stehen unter **Quelle & JSON**. Für Items sind `item:<Ressourcen-ID>` und `item-description:<Ressourcen-ID>` vorgesehen. Das ist ein Inspektorformat, kein Originalformat. Ein vollständig erfundenes Beispiel findest du in der [Demo](examples/demo/README.md).
 
 Für die Kommandozeile, mit den Pfaden des lokalen Arbeitsordners als Beispiel:
 

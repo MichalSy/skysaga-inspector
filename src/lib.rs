@@ -1,6 +1,7 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
 pub mod bpc;
 mod catalog;
+pub mod original_locale;
 pub mod quest_content;
 
 use serde::{Deserialize, Serialize};

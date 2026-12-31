@@ -58,6 +58,9 @@ pub fn quest(ui: &mut egui::Ui, q: &QuestContent, references: &[Reference]) -> O
             q.description_key.as_deref(),
         );
         text_field(ui, "Hintergrund", q.lore.as_deref(), q.lore_key.as_deref());
+        if q.english_fallback {
+            d::small(ui, "Englischer Ersatztext vorhanden", d::MUTED);
+        }
         if q.title_key.is_none()
             && q.description_key.is_none()
             && q.lore_key.is_none()
@@ -66,7 +69,7 @@ pub fn quest(ui: &mut egui::Ui, q: &QuestContent, references: &[Reference]) -> O
         {
             d::small(
                 ui,
-                "Diese Quelle enthält keine Questtexte oder Textschlüssel.",
+                "Für diese Quest sind keine Originaltexte hinterlegt.",
                 d::MUTED,
             );
         } else if (q.title_key.is_some() && !q.title_localized)
@@ -75,7 +78,7 @@ pub fn quest(ui: &mut egui::Ui, q: &QuestContent, references: &[Reference]) -> O
         {
             d::small(
                 ui,
-                "Für diese Schlüssel fehlen Sprachtexte. Unter Quellen verwalten kannst du eigene Übersetzungen laden.",
+                "Für einzelne Felder ist kein Text hinterlegt, auch nicht auf Englisch.",
                 d::MUTED,
             );
         }
@@ -179,10 +182,7 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: Option<&str>, key: Option<&
     if let Some(text) = value {
         ui.strong(label);
         ui.add(egui::Label::new(text).selectable(true));
-    } else if let Some(key) = key {
-        ui.horizontal_wrapped(|ui| {
-            d::small(ui, format!("{label} · Textschlüssel"), d::MUTED);
-            ui.monospace(key);
-        });
+    } else if key.is_some() {
+        d::small(ui, format!("{label}: Kein Spieltext gefunden"), d::MUTED);
     }
 }

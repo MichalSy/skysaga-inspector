@@ -30,6 +30,7 @@ pub struct Header {
 pub struct Entry {
     pub row: usize,
     pub offset: u64,
+    pub resource_id: u64,
     pub name_offset: i32,
     pub flags: u32,
     pub size: u32,
@@ -135,6 +136,7 @@ impl<R: Read + Seek> Archive<R> {
             entries.push(Entry {
                 row: i,
                 offset: u64_at(&row, 0),
+                resource_id: u64_at(&row, 24),
                 name_offset: u32_at(&row, 32) as i32,
                 size: u32_at(&row, 36),
                 compressed_size: u32_at(&row, 40),

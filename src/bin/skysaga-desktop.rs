@@ -13,6 +13,7 @@ mod story_view;
 
 use design as d;
 use eframe::egui::{self, RichText, vec2};
+use skysaga_inspector::original_locale::{Locale, OriginalLocales};
 use skysaga_inspector::quest_content::{
     ItemContent, Localizations, QuestContent, QuestContentIndex,
 };
@@ -133,6 +134,9 @@ struct Library {
     counts: [usize; Group::ALL.len()],
     content: Vec<Option<Content>>,
     listed: Vec<bool>,
+    original_locales: OriginalLocales,
+    custom_texts: Option<Localizations>,
+    language: LanguageChoice,
     translation_error: Option<String>,
     paths: Paths,
 }
@@ -140,6 +144,22 @@ struct Library {
 enum Content {
     Quest(Box<QuestContent>),
     Item(ItemContent),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LanguageChoice {
+    Original(Locale),
+    Custom,
+    Technical,
+}
+impl LanguageChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Original(locale) => locale.label(),
+            Self::Custom => "Eigene Übersetzung",
+            Self::Technical => "Keine Sprachdaten",
+        }
+    }
 }
 
 fn media_collection(catalog: &mut Catalog, root: &Path) {
@@ -214,11 +234,16 @@ impl Library {
                 Some(Err(e)) => (None, Some(format!("Übersetzungsdatei nicht geladen: {e}"))),
                 None => (None, None),
             };
-        let index = match &texts {
-            Some(texts) => QuestContentIndex::with_localizations(&catalog, texts),
-            None => QuestContentIndex::new(&catalog),
+        let original_locales = OriginalLocales::load(Path::new(paths.original.trim()), &catalog);
+        let language = if texts.is_some() {
+            LanguageChoice::Custom
+        } else if original_locales.available().any(|l| l == Locale::De) {
+            LanguageChoice::Original(Locale::De)
+        } else if original_locales.available().any(|l| l == Locale::En) {
+            LanguageChoice::Original(Locale::En)
+        } else {
+            LanguageChoice::Technical
         };
-        let mut content = Vec::new();
         let bundled_quests: HashSet<_> = catalog
             .assets
             .iter()
@@ -227,11 +252,68 @@ impl Library {
             .collect();
         let mut listed = Vec::new();
         let mut by_id = HashMap::new();
-        let mut titles = Vec::new();
-        let mut search_text = Vec::new();
         let mut counts = [0; Group::ALL.len()];
         for (i, a) in catalog.assets.iter().enumerate() {
             by_id.insert(a.id.clone(), i);
+            let show = a.kind != K::Quest
+                || a.source.kind != SourceKind::ReferenceDerived
+                || !bundled_quests.contains(a.key.as_str());
+            listed.push(show);
+            for (j, group) in Group::ALL.into_iter().enumerate() {
+                counts[j] += usize::from(show && group.matches(a));
+            }
+        }
+        let mut library = Self {
+            catalog,
+            by_id,
+            search_text: Vec::new(),
+            titles: Vec::new(),
+            counts,
+            content: Vec::new(),
+            listed,
+            original_locales,
+            custom_texts: texts,
+            language,
+            translation_error,
+            paths,
+        };
+        library.update_language(language);
+        Ok(library)
+    }
+
+    fn languages(&self) -> Vec<LanguageChoice> {
+        let mut choices: Vec<_> = self
+            .original_locales
+            .available()
+            .map(LanguageChoice::Original)
+            .collect();
+        if self.custom_texts.is_some() {
+            choices.push(LanguageChoice::Custom);
+        }
+        choices
+    }
+
+    fn update_language(&mut self, language: LanguageChoice) {
+        self.language = language;
+        let index = match language {
+            LanguageChoice::Original(locale) => QuestContentIndex::with_language(
+                &self.catalog,
+                &self.original_locales,
+                locale,
+                None,
+            ),
+            LanguageChoice::Custom => QuestContentIndex::with_language(
+                &self.catalog,
+                &self.original_locales,
+                Locale::En,
+                self.custom_texts.as_ref(),
+            ),
+            LanguageChoice::Technical => QuestContentIndex::new(&self.catalog),
+        };
+        self.content.clear();
+        self.titles.clear();
+        self.search_text.clear();
+        for a in &self.catalog.assets {
             let view = index
                 .quest(a)
                 .map(|q| Content::Quest(Box::new(q)))
@@ -254,28 +336,11 @@ impl Library {
             } else {
                 caption.to_owned()
             };
-            search_text.push(format!("{title} {} {body} {objective}", a.key).to_lowercase());
-            titles.push(title);
-            content.push(view);
-            let show = a.kind != K::Quest
-                || a.source.kind != SourceKind::ReferenceDerived
-                || !bundled_quests.contains(a.key.as_str());
-            listed.push(show);
-            for (j, group) in Group::ALL.into_iter().enumerate() {
-                counts[j] += usize::from(show && group.matches(a));
-            }
+            self.search_text
+                .push(format!("{title} {} {body} {objective}", a.key).to_lowercase());
+            self.titles.push(title);
+            self.content.push(view);
         }
-        Ok(Self {
-            catalog,
-            by_id,
-            search_text,
-            titles,
-            counts,
-            content,
-            listed,
-            translation_error,
-            paths,
-        })
     }
 }
 
@@ -337,7 +402,13 @@ impl Inspector {
             if let Some(result) = result {
                 self.build_job = None;
                 match result {
-                    Ok(library) => {
+                    Ok(mut library) => {
+                        if let Some(previous) = self.library.as_ref().map(|l| l.language)
+                            && library.language != previous
+                            && library.languages().contains(&previous)
+                        {
+                            library.update_language(previous);
+                        }
                         if self.library.is_none() && library.counts[0] == 0 {
                             self.group = if library
                                 .catalog
@@ -506,6 +577,7 @@ impl Inspector {
     }
 
     fn header(&mut self, ctx: &egui::Context) {
+        let mut new_language = None;
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
@@ -524,6 +596,22 @@ impl Inspector {
                             self.settings_open = true;
                         }
                         if let Some(l) = &self.library {
+                            let choices = l.languages();
+                            if choices.is_empty() {
+                                d::small(ui, "Keine Original-Sprachdaten", d::MUTED);
+                            } else {
+                                let mut choice = l.language;
+                                egui::ComboBox::from_id_salt("game-language")
+                                    .selected_text(format!("Sprache: {}", choice.label()))
+                                    .show_ui(ui, |ui| {
+                                        for item in choices {
+                                            ui.selectable_value(&mut choice, item, item.label());
+                                        }
+                                    });
+                                if choice != l.language {
+                                    new_language = Some(choice);
+                                }
+                            }
                             let build = l.catalog.build.map_or_else(
                                 || "Build unbekannt".to_owned(),
                                 |b| format!("Build {b}"),
@@ -543,6 +631,16 @@ impl Inspector {
                     });
                 });
             });
+        if let Some(choice) = new_language
+            && let Some(l) = &mut self.library
+        {
+            l.update_language(choice);
+            self.refresh_list();
+            self.scroll_offset = self
+                .selected
+                .and_then(|i| self.visible.iter().position(|&j| i == j))
+                .map(|i| i as f32 * ROW);
+        }
     }
 
     fn settings(&mut self, ctx: &egui::Context) {
