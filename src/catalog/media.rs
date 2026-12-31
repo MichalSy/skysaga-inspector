@@ -213,6 +213,7 @@ fn reference(
         target_key,
         status: ReferenceStatus::Missing,
         target_ids: Vec::new(),
+        evidence: None,
     }
 }
 

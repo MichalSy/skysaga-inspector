@@ -126,14 +126,18 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
         if matches.next().is_some() {
             continue;
         }
-        let (j, source) = if let Some(j) = direct {
-            (j, assets[i].source.clone())
+        let (j, source, evidence) = if let Some(j) = direct {
+            (
+                j,
+                assets[i].source.clone(),
+                ReferenceEvidence::ItemIconResourceName,
+            )
         } else {
             let mut candidates = Vec::new();
             if let Some((mesh, source)) = meshes.get(&assets[i].key).and_then(Option::as_ref)
                 && let Some(suffix) = mesh.strip_prefix("o_")
             {
-                candidates.push((format!("t_{suffix}_icon"), source.clone()));
+                candidates.push((format!("t_{suffix}_icon"), source.clone(), true));
             }
             if assets[i]
                 .data
@@ -143,28 +147,43 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
                 == Some("Tool")
                 && let Some(weapon) = assets[i].key.strip_prefix("Weapon_")
             {
-                candidates.push((format!("t_tool_{weapon}_icon"), assets[i].source.clone()));
+                candidates.push((
+                    format!("t_tool_{weapon}_icon"),
+                    assets[i].source.clone(),
+                    false,
+                ));
             }
-            let mut verified = candidates.into_iter().filter_map(|(key, source)| {
-                let id = texture_id(&key);
-                let Some(Some(j)) = ids.get(&id).copied() else {
-                    return None;
-                };
-                let data = assets[j].data.as_ref()?;
-                if (data.get("name_origin").is_some() && !paired.contains(&id))
-                    || !data
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&key))
-                {
-                    return None;
-                }
-                Some((j, source))
-            });
+            let mut verified = candidates
+                .into_iter()
+                .filter_map(|(key, source, from_mesh)| {
+                    let id = texture_id(&key);
+                    let Some(Some(j)) = ids.get(&id).copied() else {
+                        return None;
+                    };
+                    let data = assets[j].data.as_ref()?;
+                    if (data.get("name_origin").is_some() && !paired.contains(&id))
+                        || !data
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&key))
+                    {
+                        return None;
+                    }
+                    let evidence = if !from_mesh && data.get("name_origin").is_none() {
+                        ReferenceEvidence::ItemIconWeaponManifest
+                    } else if from_mesh && data.get("name_origin").is_none() {
+                        ReferenceEvidence::ItemIconModelManifest
+                    } else if from_mesh && paired.contains(&id) {
+                        ReferenceEvidence::ItemIconModelMaskPair
+                    } else {
+                        return None;
+                    };
+                    Some((j, source, evidence))
+                });
             let Some(candidate) = verified.next() else {
                 continue;
             };
-            if verified.any(|(j, _)| j != candidate.0) {
+            if verified.any(|(j, _, _)| j != candidate.0) {
                 continue;
             }
             candidate
@@ -177,6 +196,7 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
             target_kind: AssetKind::BpcTexture,
             target_key,
             status: ReferenceStatus::Resolved,
+            evidence: Some(evidence),
             target_ids: vec![target_id],
         });
     }

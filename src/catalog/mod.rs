@@ -222,6 +222,7 @@ fn inventory_bpc_ui(catalog: &mut Catalog, original: &Path) {
                         target_key: a.key.clone(),
                         status: ReferenceStatus::Resolved,
                         target_ids: vec![a.id.clone()],
+                        evidence: Some(ReferenceEvidence::UiTextureIdValueMatch),
                     });
                 }
             }

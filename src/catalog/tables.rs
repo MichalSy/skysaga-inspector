@@ -363,6 +363,7 @@ impl References<'_> {
             target_key: key.into(),
             status: ReferenceStatus::Missing,
             target_ids: Vec::new(),
+            evidence: None,
         });
     }
 }

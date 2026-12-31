@@ -92,6 +92,27 @@ fn reads_quest_texts_in_all_nine_languages() {
         "t_drop_Coins_icon",
         "D39236A4FBAA149D",
     );
+    use skysaga_inspector::ReferenceEvidence;
+    for (key, evidence) in [
+        ("Coins", ReferenceEvidence::ItemIconResourceName),
+        ("Chest_Golden", ReferenceEvidence::ItemIconModelManifest),
+        (
+            "Armour_Crafter_FactionBoss_A_Torso",
+            ReferenceEvidence::ItemIconModelMaskPair,
+        ),
+    ] {
+        let item = catalog
+            .assets
+            .iter()
+            .find(|a| a.kind == AssetKind::Item && a.key == key)
+            .unwrap();
+        let icon = item
+            .references
+            .iter()
+            .find(|r| r.pointer == "/image/icon")
+            .unwrap();
+        assert_eq!(icon.evidence, Some(evidence), "{key}");
+    }
     for (key, icon, resource_id) in [
         (
             "Chest_Golden",

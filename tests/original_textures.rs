@@ -46,6 +46,10 @@ fn original_textures_are_discovered_named_and_decoded() {
     assert!(!inventory.references.is_empty());
     for linked in &inventory.references {
         assert_eq!(linked.target_kind, AssetKind::BpcTexture);
+        assert_eq!(
+            linked.evidence,
+            Some(skysaga_inspector::ReferenceEvidence::UiTextureIdValueMatch)
+        );
         assert!(linked.pointer.contains("/iVAL/"));
         let target = textures
             .iter()

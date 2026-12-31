@@ -91,6 +91,8 @@ pub struct Reference {
     pub target_kind: AssetKind,
     pub target_key: String,
     pub status: ReferenceStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ReferenceEvidence>,
     /// Mehrdeutige Treffer sind begrenzt; mindestens zwei bleiben sichtbar.
     pub target_ids: Vec<String>,
 }
@@ -101,6 +103,17 @@ pub enum ReferenceStatus {
     Resolved,
     Missing,
     Ambiguous,
+}
+
+/// Belegt die Zuordnungsregel des Inspektors, nicht die Auswahl des Originalclients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceEvidence {
+    ItemIconResourceName,
+    ItemIconModelManifest,
+    ItemIconModelMaskPair,
+    ItemIconWeaponManifest,
+    UiTextureIdValueMatch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -831,6 +831,7 @@ mod tests {
             target_kind: kind,
             target_key: key.into(),
             status,
+            evidence: None,
             target_ids: if status == ReferenceStatus::Resolved {
                 vec![format!("fixture:{key}")]
             } else {

@@ -1393,6 +1393,32 @@ fn source_view(ui: &mut egui::Ui, a: &Asset, cache: &mut Option<String>) {
     if let Some(size) = a.size_bytes {
         d::small(ui, format!("{size} Byte"), d::MUTED);
     }
+    if let Some(icon) = a
+        .references
+        .iter()
+        .find(|r| r.pointer == "/image/icon" && r.evidence.is_some())
+    {
+        let basis = match icon.evidence {
+            Some(skysaga_inspector::ReferenceEvidence::ItemIconResourceName) => "Ressourcenname",
+            Some(skysaga_inspector::ReferenceEvidence::ItemIconModelManifest) => {
+                "Modellname und Originalmanifest"
+            }
+            Some(skysaga_inspector::ReferenceEvidence::ItemIconModelMaskPair) => {
+                "Modellname und Sprite-Masken-Paar"
+            }
+            Some(skysaga_inspector::ReferenceEvidence::ItemIconWeaponManifest) => {
+                "Waffenname und Originalmanifest"
+            }
+            _ => "Original-ID-Abgleich",
+        };
+        ui.separator();
+        d::small(
+            ui,
+            format!("Icon-Zuordnung im Inspektor: {basis}"),
+            d::MUTED,
+        );
+        ui.monospace(&icon.target_key);
+    }
     if let Some(data) = &a.data {
         ui.separator();
         let raw = cache.get_or_insert_with(|| {
