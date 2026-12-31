@@ -14,7 +14,7 @@ fn original_textures_are_discovered_named_and_decoded() {
         .iter()
         .filter(|a| a.kind == AssetKind::BpcTexture)
         .collect();
-    assert!(textures.len() >= 8800);
+    assert_eq!(textures.len(), 11426);
     let mask = textures
         .iter()
         .find(|a| a.name == "t_drop_CrystalGem_icon_mask")
@@ -77,6 +77,7 @@ fn original_textures_are_discovered_named_and_decoded() {
         ("ResBank_0000.bpc", 4, 256, 256, 19),
         ("ResBank_0001.bpc", 1868, 16, 16, 21),
         ("ResBank_0015.bpc", 6, 128, 128, 23),
+        ("ResBank_0015.bpc", 122, 128, 128, 23),
     ];
     for (bank, row, w, h, format) in picks {
         let mut archive = Archive::open(&root.join("Client/Data").join(bank)).unwrap();

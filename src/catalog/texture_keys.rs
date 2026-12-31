@@ -38,8 +38,11 @@ pub(super) fn apply(assets: &mut [Asset]) {
             && asset.source.kind == SourceKind::ReferenceBundle
             && asset.key.len() <= 256
         {
-            let keys = ["t_drop_", "t_tool_", "t_devi_", "t_"]
-                .map(|namespace| format!("{namespace}{}_icon", asset.key));
+            let keys = [
+                "t_drop_", "t_tool_", "t_devi_", "t_scen_", "t_scst_", "t_scga_", "t_voxel_",
+                "t_proj_", "t_",
+            ]
+            .map(|namespace| format!("{namespace}{}_icon", asset.key));
             candidates.extend(keys.iter().cloned());
             icons.push((i, keys));
         }

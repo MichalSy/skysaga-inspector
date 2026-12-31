@@ -43,7 +43,7 @@ impl Entry {
         self.flags as u8
     }
     pub fn flags_known(self) -> bool {
-        self.flags & !0x100ff == 0
+        self.flags & !0x100ff == 0 || self.flags == 0x90000
     }
     pub fn compressed(self) -> bool {
         self.flags & 0x10000 != 0
@@ -192,10 +192,16 @@ impl<R: Read + Seek> Archive<R> {
         let mut input = (&mut self.input).take(u64::from(stored.min(4096)));
         if e.compressed() {
             let mut z = ZlibDecoder::new(BufReader::with_capacity(512, input));
-            z.read_exact(prefix)
+            z.read_exact(prefix)?;
         } else {
-            input.read_exact(prefix)
+            input.read_exact(prefix)?;
         }
+        if e.flags == 0x90000 && prefix.len() >= 8 && prefix[..8] != e.resource_id.to_le_bytes() {
+            return Err(invalid(
+                "BPC-Texturkopf stimmt nicht mit der Ressourcen-ID überein",
+            ));
+        }
+        Ok(())
     }
 
     pub fn read_payload(&mut self, row: usize) -> io::Result<Vec<u8>> {
@@ -216,6 +222,11 @@ impl<R: Read + Seek> Archive<R> {
         }
         if payload.len() != decoded as usize {
             return Err(invalid("BPC-Nutzdaten haben nicht die erwartete Größe"));
+        }
+        if e.flags == 0x90000 && payload.get(..8) != Some(e.resource_id.to_le_bytes().as_slice()) {
+            return Err(invalid(
+                "BPC-Texturkopf stimmt nicht mit der Ressourcen-ID überein",
+            ));
         }
         Ok(payload)
     }

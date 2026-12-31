@@ -18,6 +18,21 @@ fn reads_quest_texts_in_all_nine_languages() {
     );
     let catalog = build_catalog(&original, Some(&reference)).unwrap();
     assert_eq!(catalog.build, Some(36731));
+    let linked_icons = catalog
+        .assets
+        .iter()
+        .filter(|asset| {
+            asset.kind == AssetKind::Item
+                && asset
+                    .references
+                    .iter()
+                    .any(|r| r.pointer == "/image/icon" && r.status == ReferenceStatus::Resolved)
+        })
+        .count();
+    assert!(
+        linked_icons >= 640,
+        "nur {linked_icons} eindeutige Item-Icons"
+    );
     let localized = OriginalLocales::load(&original, &catalog);
     assert_eq!(localized.available().count(), 9);
     let asset = catalog
