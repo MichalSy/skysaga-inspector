@@ -7,12 +7,13 @@ repository = "https://github.com/MichalSy/skysaga-inspector"
 default-run = "skysaga-inspector"
 
 [features]
-desktop = ["dep:eframe"]
+desktop = ["dep:eframe", "dep:image"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 
 [[bin]]
 name = "skysaga-inspector"

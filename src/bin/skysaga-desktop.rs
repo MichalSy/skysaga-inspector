@@ -1,291 +1,790 @@
-use eframe::egui;
-use skysaga_inspector::{AssetKind, Catalog, build_catalog};
+#[path = "inspector/design.rs"]
+mod design;
+#[path = "inspector/preview.rs"]
+mod preview;
+
+use design as d;
+use eframe::egui::{self, RichText, vec2};
+use skysaga_inspector::{Asset, AssetKind as K, Catalog, Reference, SourceKind, build_catalog};
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+const ROW: f32 = 54.0;
 const MAX_PREVIEW_BYTES: usize = 32 * 1024;
 
-#[derive(Default)]
-struct Inspector {
-    original: String,
-    reference: String,
-    search: String,
-    kind: Option<AssetKind>,
-    catalog: Option<Catalog>,
-    selected: Option<String>,
-    pending: Option<Receiver<Result<Catalog, String>>>,
-    error: Option<String>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    All,
+    #[default]
+    Quests,
+    Entities,
+    Loot,
+    Images,
+    Files,
 }
-
-impl Inspector {
-    fn load(&mut self, ctx: &egui::Context) {
-        let original = PathBuf::from(self.original.trim());
-        let reference =
-            (!self.reference.trim().is_empty()).then(|| PathBuf::from(self.reference.trim()));
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.error = None;
-        self.pending = Some(rx);
-        std::thread::spawn(move || {
-            let _ =
-                tx.send(build_catalog(&original, reference.as_deref()).map_err(|e| e.to_string()));
-            ctx.request_repaint();
-        });
+impl Group {
+    const ALL: [Self; 6] = [
+        Self::Quests,
+        Self::Entities,
+        Self::Loot,
+        Self::Images,
+        Self::Files,
+        Self::All,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Alles",
+            Self::Quests => "Quests",
+            Self::Entities => "Entitäten",
+            Self::Loot => "Items & Beute",
+            Self::Images => "Bilder",
+            Self::Files => "Dateien",
+        }
     }
-
-    fn receive(&mut self) {
-        let Some(rx) = &self.pending else { return };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Katalog konnte nicht geladen werden.".into()),
-        };
-        self.pending = None;
-        match result {
-            Ok(catalog) => {
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| !catalog.assets.iter().any(|a| &a.id == id))
-                {
-                    self.selected = None;
-                }
-                if self.selected.is_none() {
-                    self.selected = catalog
-                        .assets
-                        .iter()
-                        .find(|asset| asset.kind == AssetKind::Quest)
-                        .or_else(|| catalog.assets.first())
-                        .map(|asset| asset.id.clone());
-                }
-                self.catalog = Some(catalog);
-            }
-            Err(error) => self.error = Some(error),
+    fn matches(self, asset: &Asset) -> bool {
+        let image = asset.kind == K::File && preview::is_image_path(Path::new(&asset.source.path));
+        match self {
+            Self::All => true,
+            Self::Quests => matches!(asset.kind, K::Quest | K::QuestVendor | K::Adventure),
+            Self::Entities => asset.kind == K::Entity,
+            Self::Loot => matches!(
+                asset.kind,
+                K::Item | K::Resource | K::LootTable | K::LootList | K::RewardMail
+            ),
+            Self::Images => image,
+            Self::Files => matches!(asset.kind, K::File | K::Container) && !image,
         }
     }
 }
 
-impl eframe::App for Inspector {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive();
-        egui::TopBottomPanel::top("sources").show(ctx, |ui| {
-            ui.heading("SkySaga Inspektor");
-            for (label, input, hint) in [
-                (
-                    "Originalordner",
-                    &mut self.original,
-                    "Ordner, der Client enthält",
-                ),
-                (
-                    "C#-Referenz (optional)",
-                    &mut self.reference,
-                    "Ordner, der Bundled und Servers enthält",
-                ),
-            ] {
-                ui.horizontal(|ui| {
-                    let height = ui.spacing().interact_size.y;
-                    ui.add_sized([140.0, height], egui::Label::new(label));
-                    let width = ui.available_width().min(680.0);
-                    ui.add_sized(
-                        [width, height],
-                        egui::TextEdit::singleline(input).hint_text(hint),
-                    );
-                });
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Overview,
+    Links,
+    Source,
+}
+
+#[derive(Clone, Default)]
+struct Paths {
+    original: String,
+    reference: String,
+    images: String,
+}
+impl Paths {
+    fn reference(&self) -> Option<&Path> {
+        optional_path(&self.reference)
+    }
+    fn images(&self) -> Option<&Path> {
+        optional_path(&self.images)
+    }
+}
+
+fn optional_path(text: &str) -> Option<&Path> {
+    (!text.trim().is_empty()).then(|| Path::new(text.trim()))
+}
+
+struct Library {
+    catalog: Catalog,
+    by_id: HashMap<String, usize>,
+    search_text: Vec<String>,
+    titles: Vec<String>,
+    counts: [usize; 6],
+    paths: Paths,
+}
+
+impl Library {
+    fn open(paths: Paths) -> Result<Self, String> {
+        let catalog = build_catalog(Path::new(paths.original.trim()), paths.reference())
+            .map_err(|e| e.to_string())?;
+        let mut by_id = HashMap::new();
+        let mut titles = Vec::new();
+        let mut search_text = Vec::new();
+        let mut counts = [0; 6];
+        for (i, a) in catalog.assets.iter().enumerate() {
+            by_id.insert(a.id.clone(), i);
+            let title = d::title(&a.name, a.kind);
+            search_text.push(format!("{title} {} {}", a.key, a.source.path).to_lowercase());
+            titles.push(title);
+            for (j, group) in Group::ALL.into_iter().enumerate() {
+                counts[j] += usize::from(group.matches(a));
             }
-            ui.horizontal(|ui| {
-                let ready = !self.original.trim().is_empty() && self.pending.is_none();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Katalog laden / neu laden"))
-                    .clicked()
-                {
-                    self.load(ctx);
-                }
-                if self.pending.is_some() {
-                    ui.spinner();
-                }
-                if let Some(catalog) = &self.catalog {
-                    let build = catalog
-                        .build
-                        .map_or_else(|| "unbekannt".into(), |b| b.to_string());
-                    ui.label(format!("Build {build} | {} Einträge", catalog.assets.len()));
-                }
-            });
-            if let Some(error) = &self.error {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!("Laden fehlgeschlagen: {error}"),
-                );
-                if self.catalog.is_some() {
-                    ui.label("Der zuletzt geladene Katalog bleibt sichtbar.");
-                }
-            }
-        });
+        }
+        Ok(Self {
+            catalog,
+            by_id,
+            search_text,
+            titles,
+            counts,
+            paths,
+        })
+    }
+}
 
-        let Some(catalog) = &self.catalog else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.label("Gib einen lokalen Originalordner ein. Die Quellen werden nur gelesen.");
-            });
-            return;
-        };
+struct Picture {
+    texture: egui::TextureHandle,
+    file: String,
+    local_collection: bool,
+}
+type ImageResult = Result<Option<(preview::Preview, bool)>, String>;
+type ImageJob = Receiver<ImageResult>;
 
-        egui::SidePanel::left("assets")
-            .resizable(true)
-            .default_width(310.0)
-            .show(ctx, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Name, Schlüssel oder Pfad"),
-                );
-                egui::ComboBox::from_id_salt("kind")
-                    .selected_text(
-                        self.kind
-                            .map_or_else(|| "Alle Typen".into(), |k| format!("{k:?}")),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.kind, None, "Alle Typen");
-                        let mut kinds = Vec::new();
-                        for asset in &catalog.assets {
-                            if !kinds.contains(&asset.kind) {
-                                kinds.push(asset.kind);
-                            }
-                        }
-                        for kind in kinds {
-                            ui.selectable_value(&mut self.kind, Some(kind), format!("{kind:?}"));
-                        }
-                    });
-                let query = self.search.trim().to_lowercase();
-                let visible: Vec<_> = catalog
-                    .assets
-                    .iter()
-                    .filter(|asset| {
-                        self.kind.is_none_or(|kind| asset.kind == kind)
-                            && (query.is_empty()
-                                || [&asset.name, &asset.key, &asset.source.path]
-                                    .iter()
-                                    .any(|text| text.to_lowercase().contains(&query)))
-                    })
-                    .collect();
-                ui.label(format!("{} Treffer", visible.len()));
-                let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-                egui::ScrollArea::vertical().show_rows(ui, height, visible.len(), |ui, rows| {
-                    for row in rows {
-                        let asset = visible[row];
-                        let selected = self.selected.as_deref() == Some(asset.id.as_str());
-                        if ui
-                            .selectable_label(selected, format!("{:?}: {}", asset.kind, asset.name))
-                            .clicked()
-                        {
-                            self.selected = Some(asset.id.clone());
-                        }
-                    }
-                });
-            });
+#[derive(Default)]
+struct Inspector {
+    paths: Paths,
+    library: Option<Library>,
+    build_job: Option<Receiver<Result<Library, String>>>,
+    load_error: Option<String>,
+    picture_job: Option<ImageJob>,
+    picture: Option<Picture>,
+    preview_error: Option<String>,
+    query: String,
+    group: Group,
+    tab: Tab,
+    visible: Vec<usize>,
+    selected: Option<usize>,
+    history: Vec<usize>,
+    reset_scroll: bool,
+    settings_open: bool,
+    notices_open: bool,
+    raw_json: Option<String>,
+    detail_generation: u64,
+}
 
-        let mut navigate = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt(("detail", self.selected.as_deref())).show(ui, |ui| {
-                if !catalog.diagnostics.is_empty() {
-                    ui.collapsing(format!("Hinweise ({})", catalog.diagnostics.len()), |ui| {
-                        for item in &catalog.diagnostics {
-                            ui.label(format!("{}: {}", item.source.path, item.message));
-                        }
-                    });
-                }
-                let Some(asset) = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| catalog.assets.iter().find(|a| &a.id == id))
-                else {
-                    ui.label("Wähle links einen Eintrag aus.");
-                    return;
-                };
-                ui.heading(&asset.name);
-                ui.label(format!(
-                    "{:?} | {:?} | {}",
-                    asset.kind, asset.status, asset.key
-                ));
-                ui.label(format!(
-                    "Quelle: {:?} / {}",
-                    asset.source.kind, asset.source.path
-                ));
-                if let Some(build) = asset.source.build {
-                    ui.label(format!("Quellbuild: {build}"));
-                }
-                if let Some(pointer) = &asset.source.pointer {
-                    ui.monospace(pointer);
-                }
-                if let Some(size) = asset.size_bytes {
-                    ui.label(format!("{size} Byte"));
-                }
-                if asset.kind == AssetKind::Container {
-                    ui.label("Containerinhalt nicht gelesen.");
-                }
-                if !asset.references.is_empty() {
-                    ui.heading("Verweise");
-                    for reference in &asset.references {
-                        ui.label(format!(
-                            "{} -> {:?} {} ({:?})",
-                            reference.pointer,
-                            reference.target_kind,
-                            reference.target_key,
-                            reference.status
-                        ));
-                        for id in &reference.target_ids {
-                            if let Some(target) = catalog.assets.iter().find(|a| a.id == *id) {
-                                if ui.link(format!("Anzeigen: {}", target.name)).clicked() {
-                                    navigate = Some(target.id.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(data) = &asset.data {
-                    ui.collapsing("Rohdaten (JSON)", |ui| {
-                        if let Ok(text) = serde_json::to_string_pretty(data) {
-                            let end = text.floor_char_boundary(MAX_PREVIEW_BYTES.min(text.len()));
-                            ui.monospace(&text[..end]);
-                            if end < text.len() { ui.label("Vorschau gekürzt. Die CLI kann den vollständigen Katalog als JSON ausgeben."); }
-                        }
-                    });
-                }
-            });
-        });
-        if navigate.is_some() {
-            self.selected = navigate;
+impl Inspector {
+    fn load(&mut self, ctx: &egui::Context) {
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.load_error = None;
+        self.build_job = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(Library::open(paths));
             ctx.request_repaint();
+        });
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.build_job {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Der Katalog konnte nicht geladen werden.".into()))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.build_job = None;
+                match result {
+                    Ok(library) => {
+                        if self.library.is_none() && library.counts[0] == 0 {
+                            self.group = if library.counts[3] > 0 {
+                                Group::Images
+                            } else {
+                                Group::All
+                            };
+                        }
+                        let old = self
+                            .selected
+                            .and_then(|i| self.library.as_ref()?.catalog.assets.get(i))
+                            .map(|a| a.id.clone());
+                        self.library = Some(library);
+                        self.selected = None;
+                        self.history.clear();
+                        self.refresh_list();
+                        let choice = old
+                            .as_ref()
+                            .and_then(|id| self.library.as_ref()?.by_id.get(id))
+                            .copied()
+                            .or_else(|| self.visible.first().copied());
+                        if let Some(i) = choice {
+                            self.select(i, false, ctx);
+                        }
+                    }
+                    Err(error) => {
+                        self.load_error = Some(error);
+                        self.settings_open = true;
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.picture_job {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Die Bildvorschau wurde abgebrochen.".into()))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.picture_job = None;
+                match result {
+                    Ok(Some((image, local_collection))) => {
+                        let file = image.relative_path.to_string_lossy().into_owned();
+                        self.picture = Some(Picture {
+                            texture: image.load_texture(ctx),
+                            file,
+                            local_collection,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.preview_error = Some(error),
+                }
+            }
+        }
+    }
+
+    fn refresh_list(&mut self) {
+        self.visible.clear();
+        let Some(l) = &self.library else { return };
+        let q = self.query.to_lowercase();
+        let terms: Vec<_> = q.split_whitespace().collect();
+        self.visible
+            .extend(l.catalog.assets.iter().enumerate().filter_map(|(i, a)| {
+                (self.group.matches(a) && terms.iter().all(|term| l.search_text[i].contains(term)))
+                    .then_some(i)
+            }));
+        self.reset_scroll = true;
+    }
+
+    fn select(&mut self, i: usize, remember: bool, ctx: &egui::Context) {
+        if self.selected == Some(i) {
+            return;
+        }
+        if let (true, Some(previous)) = (remember, self.selected) {
+            if self.history.len() >= 64 {
+                self.history.remove(0);
+            }
+            self.history.push(previous);
+        }
+        self.selected = Some(i);
+        self.tab = Tab::Overview;
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.raw_json = None;
+        self.picture = None;
+        self.preview_error = None;
+        self.picture_job = None;
+        let Some(l) = &self.library else { return };
+        let a = &l.catalog.assets[i];
+        let original_image = a.source.kind == SourceKind::Original
+            && a.kind == K::File
+            && preview::is_image_path(Path::new(&a.source.path));
+        if !original_image && (a.data.is_none() || l.paths.images().is_none()) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.picture_job = Some(rx);
+        let (path, key, name) = (a.source.path.clone(), a.key.clone(), a.name.clone());
+        let paths = l.paths.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = if original_image {
+                preview::Preview::load_local(Path::new(paths.original.trim()), Path::new(&path))
+                    .map(|picture| Some((picture, false)))
+            } else if let Some(root) = paths.images() {
+                preview::Preview::load_collection(root, &key, &name)
+                    .map(|picture| Some((picture, true)))
+            } else {
+                Ok(None)
+            };
+            let _ = tx.send(match result {
+                Err(preview::PreviewError::NoMatch) => Ok(None),
+                other => other.map_err(|e| e.to_string()),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(d::PANEL)
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new("SkySaga").size(26.0).strong());
+                        d::small(ui, "ASSET-INSPEKTOR  /  LOKALES ARCHIV", d::MINT);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Quellen verwalten").clicked() {
+                            self.settings_open = true;
+                        }
+                        if let Some(l) = &self.library {
+                            let build = l.catalog.build.map_or_else(
+                                || "Build unbekannt".to_owned(),
+                                |b| format!("Build {b}"),
+                            );
+                            d::small(ui, build, d::MUTED);
+                            if !l.catalog.diagnostics.is_empty()
+                                && ui
+                                    .button(format!("{} Hinweise", l.catalog.diagnostics.len()))
+                                    .clicked()
+                            {
+                                self.notices_open = true;
+                            }
+                        }
+                        if self.build_job.is_some() {
+                            ui.spinner();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn settings(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        let mut load = false;
+        egui::Window::new("Lokale Quellen")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(570.0)
+            .show(ctx, |ui| {
+                d::small(
+                    ui,
+                    "Alles bleibt auf diesem Rechner. Der Inspektor ändert keine Spieldateien.",
+                    d::MUTED,
+                );
+                for (label, input, hint) in [
+                    (
+                        "Spielinstallation",
+                        &mut self.paths.original,
+                        "Ordner mit Client-Unterordner",
+                    ),
+                    (
+                        "C#-Referenz (optional)",
+                        &mut self.paths.reference,
+                        "Ordner mit Bundled und Servers",
+                    ),
+                    (
+                        "Eigene Bildsammlung (optional)",
+                        &mut self.paths.images,
+                        "PNG, JPEG, WebP mit genau passendem Asset-Namen",
+                    ),
+                ] {
+                    ui.label(RichText::new(label).strong());
+                    ui.add(
+                        egui::TextEdit::singleline(input)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(hint),
+                    );
+                }
+                if let Some(err) = &self.load_error {
+                    d::small(
+                        ui,
+                        format!("Katalog konnte nicht neu geladen werden: {err}"),
+                        d::AMBER,
+                    );
+                }
+                load = ui
+                    .add_enabled(
+                        self.build_job.is_none() && optional_path(&self.paths.original).is_some(),
+                        egui::Button::new("Katalog laden"),
+                    )
+                    .clicked();
+            });
+        self.settings_open = open && !load;
+        if load {
+            self.load(ctx);
+        }
+    }
+
+    fn list(&mut self, ctx: &egui::Context) {
+        let mut next = None;
+        let mut category_changed = false;
+        egui::SidePanel::left("library").resizable(false).exact_width(350.0).frame(egui::Frame::new().fill(d::PANEL).inner_margin(egui::Margin::symmetric(12, 12))).show(ctx, |ui| {
+            ui.label(RichText::new("Bibliothek").size(21.0).strong());
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 38.0).max(150.0);
+                let changed = ui.add_sized([w, 32.0], egui::TextEdit::singleline(&mut self.query).hint_text("Namen, ID oder Pfad suchen")).changed();
+                if ui.add_enabled(!self.query.is_empty(), egui::Button::new("X")).on_hover_text("Suche leeren").clicked() { self.query.clear(); self.refresh_list(); }
+                else if changed { self.refresh_list(); }
+            });
+            let counts = self.library.as_ref().map(|l| l.counts).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                for (n, group) in Group::ALL.into_iter().enumerate() {
+                    let label = format!("{} {}", group.label(), counts[n]);
+                    if ui.selectable_label(self.group == group, label).clicked() && self.group != group {
+                        self.group = group;
+                        self.refresh_list();
+                        category_changed = true;
+                        next = self.visible.first().copied();
+                    }
+                }
+            });
+            d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
+            ui.separator();
+            let reset = std::mem::take(&mut self.reset_scroll);
+            let Some(l) = &self.library else { return };
+            let height = ui.available_height().max(1.0);
+            if self.visible.is_empty() {
+                d::small(ui, if self.group == Group::Images && self.query.is_empty() { "Keine losen Bilddateien gefunden. Die Spielcontainer sind noch nicht lesbar." } else { "Keine Treffer. Ändere den Suchtext oder die Kategorie." }, d::MUTED);
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut area = egui::ScrollArea::vertical().id_salt("fixed-asset-list").auto_shrink([false, false]).max_height(height)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                if reset { area = area.vertical_scroll_offset(0.0); }
+                area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
+                    for row in rows {
+                        let i = self.visible[row];
+                        if asset_row(ui, &l.catalog.assets[i], &l.titles[i], self.selected == Some(i)) { next = Some(i); }
+                    }
+                });
+            });
+        });
+        if let Some(i) = next {
+            self.select(i, true, ctx);
+        } else if category_changed {
+            self.selected = None;
+            self.picture_job = None;
+            self.picture = None;
+        }
+    }
+
+    fn detail(&mut self, ctx: &egui::Context) {
+        let mut back = false;
+        let mut navigate = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(d::BASE).inner_margin(egui::Margin::symmetric(20, 14))).show(ctx, |ui| {
+            let Some((l, index)) = self.library.as_ref().zip(self.selected) else {
+                ui.heading(if self.library.is_some() { "Keine Auswahl" } else { "Spielwelt durchsuchen" });
+                let hint = if self.library.is_none() { "Lade eine lokale Installation, um ihre Daten zu durchsuchen." }
+                    else if self.group == Group::Images { "Diese Installation enthält keine losen Bilder in den unterstützten Formaten." }
+                    else { "Wähle links eine Kategorie oder ändere den Suchtext." };
+                d::small(ui, hint, d::MUTED);
+                if ui.button("Quellen öffnen").clicked() { self.settings_open = true; }
+                return;
+            };
+            let a = &l.catalog.assets[index];
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.history.is_empty(), egui::Button::new("Zurück")).clicked() { back = true; }
+                d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2);
+                d::small(ui, d::source(a.source.kind), d::MUTED);
+            });
+            ui.label(RichText::new(&l.titles[index]).size(28.0).strong());
+            d::small(ui, &a.key, d::MUTED);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Overview, "Übersicht");
+                ui.selectable_value(&mut self.tab, Tab::Links, format!("Verknüpfungen ({})", a.references.len()));
+                ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
+            });
+            ui.separator();
+            let reset_detail = egui::Id::new("detail-generation");
+            let reset = ui.data_mut(|data| {
+                let old = data.get_temp::<u64>(reset_detail);
+                data.insert_temp(reset_detail, self.detail_generation);
+                old != Some(self.detail_generation)
+            });
+            let mut area = egui::ScrollArea::vertical().id_salt(("detail", self.tab as u8)).auto_shrink([false, false]);
+            if reset { area = area.vertical_scroll_offset(0.0); }
+            area.show(ui, |ui| {
+                match self.tab {
+                    Tab::Overview => {
+                        if let Some(picture) = &self.picture { show_picture(ui, picture); }
+                        else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
+                        else if a.data.is_some() {
+                            d::graph(ui, a);
+                            d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);
+                        } else {
+                            ui.label(RichText::new(if a.kind == K::Container { "Container noch nicht lesbar" } else { "Keine Bildvorschau" }).size(21.0));
+                            d::small(ui, if a.kind == K::Container { "Dieser Eintrag wurde inventarisiert. Sein Inhalt wird nicht ausgelesen." } else { "Dieser Dateityp wird nicht als Bild dargestellt." }, d::MUTED);
+                        }
+                        if let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Direkte Beziehungen").size(19.0).strong());
+                        navigate = links(ui, a.references.iter().take(4), l);
+                        if a.references.len() > 4 && ui.button("Alle Verknüpfungen anzeigen").clicked() { self.tab = Tab::Links; }
+                        if a.references.is_empty() { d::small(ui, "Keine Beziehungen in dieser Quelle erfasst.", d::MUTED); }
+                    }
+                    Tab::Links => {
+                        if a.references.is_empty() { d::small(ui, "Keine Beziehungen in dieser Quelle erfasst.", d::MUTED); }
+                        navigate = links(ui, a.references.iter(), l);
+                    }
+                    Tab::Source => {
+                        source_view(ui, a, &mut self.raw_json);
+                    }
+                }
+            });
+        });
+        if back && let Some(i) = self.history.pop() {
+            self.select(i, false, ctx);
+        } else if let Some(i) = navigate {
+            self.select(i, true, ctx);
+        }
+    }
+}
+
+fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::click());
+    let p = ui.painter_at(rect);
+    let (name, token, accent) = if Group::Images.matches(a) {
+        ("Bild", "P", d::MINT)
+    } else {
+        d::kind(a.kind)
+    };
+    if selected || response.hovered() {
+        p.rect_filled(
+            rect.shrink2(vec2(1.0, 2.0)),
+            8.0,
+            if selected { d::LINE } else { d::CARD },
+        );
+    }
+    if selected {
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min + vec2(1.0, 9.0), vec2(3.0, ROW - 18.0)),
+            2.0,
+            accent,
+        );
+    }
+    d::tile(
+        &p,
+        egui::Rect::from_min_size(rect.min + vec2(11.0, 10.0), vec2(34.0, 34.0)),
+        token,
+        accent,
+    );
+    let available = (rect.width() - 63.0).max(1.0);
+    line(
+        &p,
+        rect.min + vec2(55.0, 9.0),
+        title,
+        available,
+        15.0,
+        d::TEXT,
+    );
+    let sub = format!("{}  /  {}", name, d::source(a.source.kind));
+    line(
+        &p,
+        rect.min + vec2(55.0, 29.0),
+        &sub,
+        available,
+        12.0,
+        d::MUTED,
+    );
+    response.on_hover_text(title).clicked()
+}
+
+fn line(
+    p: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    width: f32,
+    size: f32,
+    color: egui::Color32,
+) {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::FontId::proportional(size),
+        color,
+        width,
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    p.galley(pos, p.layout_job(job), color);
+}
+
+fn show_picture(ui: &mut egui::Ui, picture: &Picture) {
+    let [w, h] = picture.texture.size();
+    let bounds = vec2(ui.available_width() - 26.0, 410.0);
+    let scale = (bounds.x / w as f32).min(bounds.y / h as f32).min(3.0);
+    egui::Frame::new()
+        .fill(d::CARD)
+        .corner_radius(12)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(bounds.x);
+            ui.vertical_centered(|ui| {
+                ui.image((
+                    picture.texture.id(),
+                    vec2(w as f32 * scale, h as f32 * scale),
+                ));
+            });
+        });
+    d::small(
+        ui,
+        format!(
+            "{}  /  {}  /  {w} x {h}",
+            if picture.local_collection {
+                "Lokale Bildzuordnung"
+            } else {
+                "Bilddatei"
+            },
+            picture.file
+        ),
+        d::MUTED,
+    );
+}
+
+fn links<'a>(
+    ui: &mut egui::Ui,
+    refs: impl Iterator<Item = &'a Reference>,
+    lib: &Library,
+) -> Option<usize> {
+    let mut selected = None;
+    for r in refs {
+        egui::Frame::new()
+            .fill(d::CARD)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let (status, color) = d::resolution(r.status);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(d::reference_label(r)).strong());
+                    d::small(ui, status, color);
+                });
+                if r.target_ids.is_empty() {
+                    ui.label(d::title(&r.target_key, r.target_kind));
+                }
+                for id in &r.target_ids {
+                    if let Some(&i) = lib.by_id.get(id)
+                        && ui
+                            .link(format!("Öffnen: {}", lib.titles[i]))
+                            .on_hover_text(&r.pointer)
+                            .clicked()
+                    {
+                        selected = Some(i);
+                    }
+                }
+            });
+    }
+    selected
+}
+
+fn source_view(ui: &mut egui::Ui, a: &Asset, cache: &mut Option<String>) {
+    d::small(ui, d::source(a.source.kind), d::MINT);
+    ui.label(&a.source.path);
+    if let Some(build) = a.source.build {
+        d::small(ui, format!("Quellbuild: {build}"), d::MUTED);
+    }
+    if let Some(pointer) = &a.source.pointer {
+        ui.monospace(pointer);
+    }
+    if let Some(size) = a.size_bytes {
+        d::small(ui, format!("{size} Byte"), d::MUTED);
+    }
+    if let Some(data) = &a.data {
+        ui.separator();
+        let raw = cache.get_or_insert_with(|| {
+            let mut text = serde_json::to_string_pretty(data).unwrap_or_default();
+            if text.len() > MAX_PREVIEW_BYTES {
+                text.truncate(text.floor_char_boundary(MAX_PREVIEW_BYTES));
+                text.push_str(
+                    "
+
+[Vorschau gekürzt; vollständiger Katalog über die CLI]",
+                );
+            }
+            text
+        });
+        ui.add(egui::Label::new(RichText::new(raw.as_str()).monospace()).selectable(true));
+    }
+}
+
+impl eframe::App for Inspector {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive(ctx);
+        self.header(ctx);
+        if self.library.is_some() {
+            self.list(ctx);
+        }
+        self.detail(ctx);
+        if self.settings_open {
+            self.settings(ctx);
+        }
+        if self.notices_open
+            && let Some(l) = &self.library
+        {
+            egui::Window::new("Hinweise zu den Quellen")
+                .open(&mut self.notices_open)
+                .default_width(500.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            for note in &l.catalog.diagnostics {
+                                ui.label(&note.message);
+                                d::small(ui, &note.source.path, d::MUTED);
+                            }
+                        });
+                });
         }
     }
 }
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
-    let original = args.next();
-    let reference = args.next();
-    let options = eframe::NativeOptions {
+    let mut arg = || {
+        args.next()
+            .map(|p| PathBuf::from(p).to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let paths = Paths {
+        original: arg(),
+        reference: arg(),
+        images: arg(),
+    };
+    let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 760.0])
-            .with_min_inner_size([620.0, 380.0]),
+            .with_inner_size([1260.0, 820.0])
+            .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
         "SkySaga Inspektor",
-        options,
+        opts,
         Box::new(move |cc| {
+            d::theme(&cc.egui_ctx);
             let mut app = Inspector {
-                original: original
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                reference: reference
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                paths,
                 ..Default::default()
             };
-            if !app.original.trim().is_empty() {
+            if optional_path(&app.paths.original).is_some() {
                 app.load(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_and_long_rows_use_exactly_the_same_height() {
+        let ctx = egui::Context::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/original");
+        let catalog = build_catalog(&root, None).unwrap();
+        let a = &catalog.assets[0];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(180.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for caption in ["kurz".to_owned(), "Sehr langer Name / ".repeat(80)] {
+                    let top = ui.next_widget_position().y;
+                    asset_row(ui, a, &caption, false);
+                    assert_eq!(ui.next_widget_position().y - top, ROW);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn image_filter_is_separate_from_container_inventory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/original");
+        let catalog = build_catalog(&root, None).unwrap();
+        let mut images = catalog.assets.iter().filter(|a| Group::Images.matches(a));
+        let image = images.next().expect("synthetisches Bild in der Demo");
+        assert_eq!(image.name, "DemoImage.png");
+        assert!(!Group::Files.matches(image));
+        assert!(images.next().is_none());
+    }
 }

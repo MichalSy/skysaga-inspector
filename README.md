@@ -17,7 +17,7 @@ SkySaga: Infinite Isles als Andenken erhalten und seine Spielwelt wieder erkundb
 
 ## Erste Version
 
-Der MVP enthält eine Kommandozeile und eine native Oberfläche mit Suche, Typfilter, Quelldetails, JSON-Ansicht und anklickbaren Verweisen. Die Oberfläche kann Quellen manuell neu laden; automatische Dateibeobachtung und Originalmedien-Vorschauen folgen später. Die 16 BPC-Container werden als Dateien inventarisiert, nicht dekodiert.
+Der MVP enthält eine Kommandozeile und einen nativen Asset-Browser. Links stehen Kategorien und Suche; rechts findest du eine Vorschau, auflösbare Beziehungen und die Quelle. Quest- und Item-Beziehungen lassen sich als Datenschema lesen. Lose PNG-, JPEG- und WebP-Dateien aus der Installation werden in der Kategorie **Bilder** angezeigt. Die 16 BPC-Container werden nur inventarisiert. Deshalb sind die darin vermuteten Originalgrafiken noch nicht sichtbar. Quellen lassen sich manuell neu laden.
 
 ### Bauen und starten
 
@@ -30,6 +30,8 @@ cargo run --locked --features desktop --bin skysaga-desktop
 ```
 
 Im Fenster den eigenen Spielordner angeben (der Ordner, der `Client/` enthält). Für Quest-, NPC- und Item-Daten zusätzlich den lokalen C#-Referenzordner angeben, der `Bundled/` und `Servers/` enthält. Beide Quellen bleiben separat.
+
+Unter **Quellen verwalten** kannst du zusätzlich einen lokalen Bildordner eintragen. Bei einem Datensatz zeigt der Inspektor ein Bild nur bei eindeutigem Match von Asset-Namen oder Schlüssel mit Dateiname bzw. Dateistamm an. Die Anzeige kennzeichnet das Bild als lokale Zuordnung; sie ändert keine Spieldateien.
 
 Für die Kommandozeile, mit den Pfaden des lokalen Arbeitsordners als Beispiel:
 
