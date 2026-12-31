@@ -147,6 +147,7 @@ fn item_line(
     cell.set_width(text_width);
     cell.spacing_mut().item_spacing.y = 3.0;
     let label = RichText::new(caption).size(16.0).strong().color(color);
+    let label = if linked { label.underline() } else { label };
     let response = cell.add(egui::Label::new(label).wrap().sense(if linked {
         egui::Sense::click()
     } else {
@@ -155,7 +156,11 @@ fn item_line(
     if let Some(detail) = detail {
         d::small(&mut cell, detail, d::MUTED);
     }
-    linked && response.on_hover_text(key).clicked()
+    linked
+        && response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(key)
+            .clicked()
 }
 
 pub fn item(ui: &mut egui::Ui, a: &ItemContent) {
