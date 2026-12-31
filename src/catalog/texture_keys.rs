@@ -205,7 +205,7 @@ fn icon_pair(sprite: &Asset, key: &str, mask: &Asset, mask_key: &str) -> bool {
             .and_then(Value::as_str)
             .is_none_or(|n| n.eq_ignore_ascii_case(name))
     };
-    sprite.source.path == mask.source.path
+    sprite.source.build == mask.source.build
         && agrees(s, key)
         && agrees(m, mask_key)
         && ["width", "height"].into_iter().all(|field| {

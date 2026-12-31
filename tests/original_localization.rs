@@ -108,6 +108,11 @@ fn reads_quest_texts_in_all_nine_languages() {
             "t_gear_Arctic_Exile_Heavy_1_Arms_icon",
             "F42CD4FB374BF342",
         ),
+        (
+            "Armour_Crafter_FactionBoss_A_Torso",
+            "t_gear_Crafter_FactionBoss_A_Torso_icon",
+            "4E190DEAD03B4787",
+        ),
     ] {
         let item = catalog
             .assets
