@@ -446,30 +446,6 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
             let Some((token, after)) = tail.split_once('}') else {
                 break;
             };
-            if token.starts_with("control:") {
-                let binding = if self.remaining > 0 {
-                    self.remaining -= 1;
-                    (self.resolve)(token)
-                } else {
-                    None
-                };
-                if let Some(binding) = binding {
-                    append_bounded(out, prefix);
-                    append_bounded(out, &clean_text(&binding));
-                } else if let (Some(before_hint), Some(after_hint)) = (
-                    prefix.trim_end().strip_suffix('('),
-                    after.trim_start().strip_prefix(')'),
-                ) {
-                    append_bounded(out, without_control_connector(before_hint));
-                    rest = after_hint;
-                    continue;
-                } else {
-                    append_bounded(out, prefix);
-                    append_bounded(out, "[…]");
-                }
-                rest = after;
-                continue;
-            }
             append_bounded(out, prefix);
             let mut replaced = false;
             match token {
@@ -482,6 +458,13 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
                 "resource" => {
                     if let Some(resource) = self.resource {
                         append_bounded(out, resource);
+                        replaced = true;
+                    }
+                }
+                control if control.starts_with("control:") && self.remaining > 0 => {
+                    self.remaining -= 1;
+                    if let Some(binding) = (self.resolve)(control) {
+                        append_bounded(out, &clean_text(&binding));
                         replaced = true;
                     }
                 }
@@ -502,30 +485,12 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
                 _ => {}
             }
             if !replaced {
-                append_bounded(out, "[…]");
+                append_bounded(out, &rest[prefix.len()..rest.len() - after.len()]);
             }
             rest = after;
         }
         append_bounded(out, rest);
     }
-}
-
-fn without_control_connector(text: &str) -> &str {
-    let text = text.trim_end();
-    [
-        " avec",
-        " with",
-        " mit",
-        " mittels",
-        " con",
-        " com",
-        " cu",
-        " za pomocą",
-    ]
-    .into_iter()
-    .find_map(|word| text.strip_suffix(word))
-    .unwrap_or(text)
-    .trim_end()
 }
 
 fn append_bounded(out: &mut String, text: &str) {
@@ -653,17 +618,14 @@ mod tests {
             calls += 1;
             Some("{string:CYCLE}".into())
         });
-        assert_eq!(value, "[…]");
+        assert_eq!(value, "{string:CYCLE}");
         assert_eq!(calls, MAX_TEMPLATE_DEPTH);
     }
 
     #[test]
-    fn unresolved_control_removes_only_its_optional_hint() {
+    fn preserves_unresolved_placeholders_and_resolves_user_bindings() {
         let marked = "Öffne die Übersicht mit ({control: Test Action}).";
-        assert_eq!(
-            render_template(marked, None, None, None, |_| None),
-            "Öffne die Übersicht."
-        );
+        assert_eq!(render_template(marked, None, None, None, |_| None), marked);
         assert_eq!(
             render_template(marked, None, None, None, |key| (key
                 == "control: Test Action")
@@ -674,7 +636,12 @@ mod tests {
             render_template("{control: Test Action} drücken", None, None, None, |_| {
                 None
             }),
-            "[…] drücken"
+            "{control: Test Action} drücken"
+        );
+        let unresolved = "{future: etwas} {required} {string:TEST_UNKNOWN}";
+        assert_eq!(
+            render_template(unresolved, None, None, None, |_| None),
+            unresolved
         );
     }
 
@@ -754,13 +721,13 @@ mod tests {
         };
         assert_eq!(render(&catalog), "Ort: Turm.");
         catalog.assets[1].data = Some(json!({"NameStringID": "UNKNOWN_LOCATION"}));
-        assert_eq!(render(&catalog), "Ort: […].");
+        assert_eq!(render(&catalog), "Ort: {landmark}.");
         catalog.assets[1].data = Some(json!({"NameStringID": "TEST_LOCATION"}));
         catalog.assets[0].references[0].status = Missing;
-        assert_eq!(render(&catalog), "Ort: […].");
+        assert_eq!(render(&catalog), "Ort: {landmark}.");
         catalog.assets[0].references[0].status = Resolved;
         catalog.assets[0].references[0].pointer = "/unrelated/BelongsToLandmark".into();
-        assert_eq!(render(&catalog), "Ort: […].");
+        assert_eq!(render(&catalog), "Ort: {landmark}.");
     }
 
     #[test]

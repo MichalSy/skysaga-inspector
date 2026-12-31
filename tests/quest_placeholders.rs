@@ -31,7 +31,10 @@ fn renders_the_actual_relic_quest_chest_landmark() {
         .quest(controls)
         .unwrap()
         .title;
-    assert_eq!(title, "Öffne dein Inventar");
+    assert_eq!(
+        title,
+        "Öffne dein Inventar mit ({control: toggle Inventory})"
+    );
     let quest = catalog
         .assets
         .iter()
@@ -70,8 +73,8 @@ fn renders_the_actual_relic_quest_chest_landmark() {
                 .is_some_and(|text| text.ends_with(expected)),
             "{locale:?}: {description}"
         );
-        assert!(!view.title.contains("[…]"));
-        assert!(!description.contains("[…]"));
+        assert!(!view.title.contains("{landmark}"));
+        assert!(!description.contains("{landmark}"));
         assert!(!view.english_fallback, "{locale:?}");
     }
 }
