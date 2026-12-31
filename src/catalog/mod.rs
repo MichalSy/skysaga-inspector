@@ -1,6 +1,7 @@
 use crate::*;
 use std::{collections::HashMap, fs, io::Read, path::PathBuf};
 
+mod media;
 mod tables;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
                     );
                 }
                 tables::load(&mut catalog, &path);
+                media::load(&mut catalog, &path);
             }
             Ok(_) => note(
                 &mut catalog,
@@ -306,7 +308,7 @@ fn resolve(assets: &mut [Asset]) {
             let fallback = match reference.source.kind {
                 SourceKind::ReferenceBundle => SourceKind::ReferenceDerived,
                 SourceKind::ReferenceDerived => SourceKind::ReferenceBundle,
-                SourceKind::Original => continue,
+                SourceKind::Original | SourceKind::LocalMedia => continue,
             };
             let lookup = |kind| {
                 [reference.source.kind, fallback]

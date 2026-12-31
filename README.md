@@ -17,7 +17,15 @@ SkySaga: Infinite Isles als Andenken erhalten und seine Spielwelt wieder erkundb
 
 ## Erste Version
 
-Der MVP enthält eine Kommandozeile und einen nativen Asset-Browser. Links stehen Kategorien und Suche; rechts findest du eine Vorschau, auflösbare Beziehungen und die Quelle. Quest- und Item-Beziehungen lassen sich als Datenschema lesen. Lose PNG-, JPEG- und WebP-Dateien aus der Installation werden in der Kategorie **Bilder** angezeigt. Die 16 BPC-Container werden nur inventarisiert. Deshalb sind die darin vermuteten Originalgrafiken noch nicht sichtbar. Quellen lassen sich manuell neu laden.
+Der Inspektor zeigt Spielinhalte, keine allgemeine Dateiliste. Die CLI kann den technischen Dateibestand weiterhin ausgeben. Quellen lassen sich manuell neu laden.
+
+- **Quests, Texte und Items:** Aufgaben, Erfahrungspunkte, anklickbare Belohnungen und Sprachschlüssel. Eine Originalübersetzungstabelle liegt in den geprüften Quellen nicht lesbar vor.
+- **Bilder:** Lose PNG-, JPEG- und WebP-Dateien werden angezeigt.
+- **Modelle und Animationen:** Räumliche Vorschau aus Voxelbelegung oder gemessener Begrenzungsbox sowie Informationen zu Animationsclips. Kein Originalmesh oder animiertes Rig.
+- **UI:** Farbproben und Stildefinitionen als Text; keine Ausführung von HTML oder Skripten.
+- **Sounds:** Wwise-Ereignisse und Bankzuordnungen aus dem Katalog; frei vorliegende kompatible WAV-Dateien mit Wellenform und Wiedergabe.
+
+Die BPC-Container werden nicht geöffnet. Originalgrafiken, Originalmeshes, lokalisierte Originaltexte und Originalsounds aus diesen Containern sind daher nicht vorzeigbar.
 
 ### Bauen und starten
 
@@ -31,7 +39,7 @@ cargo run --locked --features desktop --bin skysaga-desktop
 
 Im Fenster den eigenen Spielordner angeben (der Ordner, der `Client/` enthält). Für Quest-, NPC- und Item-Daten zusätzlich den lokalen C#-Referenzordner angeben, der `Bundled/` und `Servers/` enthält. Beide Quellen bleiben separat.
 
-Unter **Quellen verwalten** kannst du zusätzlich einen lokalen Bildordner eintragen. Bei einem Datensatz zeigt der Inspektor ein Bild nur bei eindeutigem Match von Asset-Namen oder Schlüssel mit Dateiname bzw. Dateistamm an. Die Anzeige kennzeichnet das Bild als lokale Zuordnung; sie ändert keine Spieldateien.
+Unter **Quellen verwalten** kannst du einen zusätzlich freigegebenen, flachen Medienordner mit Bildern und WAVs eintragen. Ein eindeutiges Bild mit passendem Asset-Namen wird außerdem als lokale Zuordnung am Datensatz gezeigt. Eigene Übersetzungen funktionieren über eine flache JSON-Datei (Schlüssel auf Text); verwende dafür die sichtbaren Questschlüssel oder `item:<Ressourcen-ID>` und `item-description:<Ressourcen-ID>` für Items. Das ist ein Inspektorformat, kein Originalformat. Ein vollständig erfundenes Beispiel findest du in der [Demo](examples/demo/README.md).
 
 Für die Kommandozeile, mit den Pfaden des lokalen Arbeitsordners als Beispiel:
 

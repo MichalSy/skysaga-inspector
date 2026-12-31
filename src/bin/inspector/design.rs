@@ -45,6 +45,11 @@ pub fn kind(k: K) -> (&'static str, &'static str, C) {
         K::LootTable => ("Beutetabelle", "B", AMBER),
         K::LootList => ("Beuteliste", "B", AMBER),
         K::RewardMail => ("Belohnungspost", "B", AMBER),
+        K::Model => ("Modell", "M", C::from_rgb(142, 194, 255)),
+        K::Animation => ("Animation", "A", C::from_rgb(169, 171, 250)),
+        K::UiStyle => ("UI-Stil", "U", C::from_rgb(234, 166, 228)),
+        K::AudioBank => ("Soundbank", "B", C::from_rgb(117, 218, 179)),
+        K::AudioEvent => ("Soundereignis", "S", C::from_rgb(117, 218, 179)),
         K::File => ("Datei", "D", MUTED),
         K::Container => ("Container", "C", MUTED),
     }
@@ -55,6 +60,7 @@ pub fn source(k: SourceKind) -> &'static str {
         SourceKind::Original => "Originalinstallation",
         SourceKind::ReferenceBundle => "Build-Referenz",
         SourceKind::ReferenceDerived => "Serverableitung",
+        SourceKind::LocalMedia => "Eigener Medienordner",
     }
 }
 

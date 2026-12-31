@@ -168,7 +168,7 @@ impl Preview {
     }
 }
 
-fn canonical_root(root: &Path) -> Result<PathBuf, PreviewError> {
+pub(super) fn canonical_root(root: &Path) -> Result<PathBuf, PreviewError> {
     let root = root.canonicalize()?;
     let meta = fs::symlink_metadata(&root)?;
     if !meta.is_dir() || is_link_or_reparse(&meta) {
@@ -177,7 +177,10 @@ fn canonical_root(root: &Path) -> Result<PathBuf, PreviewError> {
     Ok(root)
 }
 
-fn checked_file(root: &Path, relative: &Path) -> Result<(PathBuf, Metadata), PreviewError> {
+pub(super) fn checked_file(
+    root: &Path,
+    relative: &Path,
+) -> Result<(PathBuf, Metadata), PreviewError> {
     let mut parts = relative.components().peekable();
     if parts.peek().is_none() {
         return Err(PreviewError::InvalidPath);
@@ -217,7 +220,7 @@ fn checked_file(root: &Path, relative: &Path) -> Result<(PathBuf, Metadata), Pre
     Err(PreviewError::InvalidPath)
 }
 
-fn is_link_or_reparse(meta: &Metadata) -> bool {
+pub(super) fn is_link_or_reparse(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -229,7 +232,7 @@ fn is_link_or_reparse(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_file(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

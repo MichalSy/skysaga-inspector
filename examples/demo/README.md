@@ -10,3 +10,5 @@ cargo run --locked --features desktop --bin skysaga-desktop -- examples/demo/ori
 In der Desktop-Ansicht nach `DemoQuest` suchen und die Verweise zu `DemoReward`, `DemoList`, `DemoItem` und `DemoEntity` öffnen.
 
 In der Kategorie **Bilder** steht `DemoImage.png`. Die Vorschau zeigt die Pixel der mitgelieferten, selbst erstellten Testgrafik. Wenn du den Desktop nur mit `examples/demo/original` startest, öffnet er direkt diese Bildansicht.
+
+Unter **Sounds** kannst du `DemoSound.wav` abspielen und das synthetische Ereignis `DemoEvent` in seiner Bankzuordnung betrachten. Unter **Modelle** zeigt `DemoModel` drei Voxelfelder; unter **UI** zeigt `DemoPanel` Farben aus einer einfachen Stildefinition. Unter **Quellen verwalten** kannst du die eigene [Beispielübersetzung](translation-de.json) hinzufügen und `DemoQuest` und `DemoItem` mit lesbaren Texten öffnen.

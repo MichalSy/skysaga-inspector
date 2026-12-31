@@ -1,5 +1,6 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
 mod catalog;
+pub mod quest_content;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +42,11 @@ pub enum AssetKind {
     LootTable,
     LootList,
     RewardMail,
+    Model,
+    Animation,
+    UiStyle,
+    AudioBank,
+    AudioEvent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +62,7 @@ pub enum SourceKind {
     Original,
     ReferenceBundle,
     ReferenceDerived,
+    LocalMedia,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

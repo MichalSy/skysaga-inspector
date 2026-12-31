@@ -83,6 +83,9 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
                 continue;
             }
         };
+        if path == "Bundled/36731/GeoData.json" {
+            media::load_geo(catalog, &origin, &mut json);
+        }
         for &(name, table) in tables {
             let prefix = if name.is_empty() {
                 String::new()

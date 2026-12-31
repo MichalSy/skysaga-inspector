@@ -1,13 +1,25 @@
+#[path = "inspector/audio.rs"]
+mod audio;
 #[path = "inspector/design.rs"]
 mod design;
+#[path = "inspector/media_view.rs"]
+mod media_view;
 #[path = "inspector/preview.rs"]
 mod preview;
+#[path = "inspector/story_view.rs"]
+mod story_view;
 
 use design as d;
 use eframe::egui::{self, RichText, vec2};
-use skysaga_inspector::{Asset, AssetKind as K, Catalog, Reference, SourceKind, build_catalog};
+use skysaga_inspector::quest_content::{
+    ItemContent, Localizations, QuestContent, QuestContentIndex,
+};
+use skysaga_inspector::{
+    Asset, AssetKind as K, AssetStatus, Catalog, Diagnostic, Provenance, Reference, SourceKind,
+    build_catalog,
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -20,44 +32,71 @@ enum Group {
     All,
     #[default]
     Quests,
+    Texts,
     Entities,
     Loot,
     Images,
-    Files,
+    Models,
+    Interface,
+    Sounds,
 }
 impl Group {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Quests,
-        Self::Entities,
         Self::Loot,
+        Self::Texts,
         Self::Images,
-        Self::Files,
+        Self::Models,
+        Self::Interface,
+        Self::Sounds,
+        Self::Entities,
         Self::All,
     ];
     fn label(self) -> &'static str {
         match self {
             Self::All => "Alles",
             Self::Quests => "Quests",
+            Self::Texts => "Texte",
             Self::Entities => "Entitäten",
-            Self::Loot => "Items & Beute",
+            Self::Loot => "Items",
             Self::Images => "Bilder",
-            Self::Files => "Dateien",
+            Self::Models => "Modelle",
+            Self::Interface => "UI",
+            Self::Sounds => "Sounds",
         }
     }
     fn matches(self, asset: &Asset) -> bool {
         let image = asset.kind == K::File && preview::is_image_path(Path::new(&asset.source.path));
+        let wav = loose_wav(asset);
         match self {
-            Self::All => true,
-            Self::Quests => matches!(asset.kind, K::Quest | K::QuestVendor | K::Adventure),
+            Self::All => !matches!(asset.kind, K::File | K::Container) || image || wav,
+            Self::Quests => matches!(asset.kind, K::Quest | K::QuestVendor),
+            Self::Texts => {
+                asset.kind == K::Quest
+                    && ["Name", "Description", "Lore"].iter().any(|key| {
+                        asset
+                            .data
+                            .as_ref()
+                            .and_then(|v| v.get("MeandrosInfo"))
+                            .and_then(|v| v.get(*key))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+            }
             Self::Entities => asset.kind == K::Entity,
-            Self::Loot => matches!(
-                asset.kind,
-                K::Item | K::Resource | K::LootTable | K::LootList | K::RewardMail
-            ),
+            Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image,
-            Self::Files => matches!(asset.kind, K::File | K::Container) && !image,
+            Self::Models => matches!(asset.kind, K::Model | K::Animation),
+            Self::Interface => asset.kind == K::UiStyle,
+            Self::Sounds => wav || matches!(asset.kind, K::AudioBank | K::AudioEvent),
         }
     }
+}
+
+fn loose_wav(a: &Asset) -> bool {
+    a.kind == K::File
+        && matches!(a.source.kind, SourceKind::Original | SourceKind::LocalMedia)
+        && audio::is_wav_path(Path::new(&a.source.path))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -73,6 +112,7 @@ struct Paths {
     original: String,
     reference: String,
     images: String,
+    translations: String,
 }
 impl Paths {
     fn reference(&self) -> Option<&Path> {
@@ -80,6 +120,13 @@ impl Paths {
     }
     fn images(&self) -> Option<&Path> {
         optional_path(&self.images)
+    }
+    fn media_root(&self, source: SourceKind) -> Option<&Path> {
+        match source {
+            SourceKind::Original => optional_path(&self.original),
+            SourceKind::LocalMedia => self.images(),
+            _ => None,
+        }
     }
 }
 
@@ -92,25 +139,139 @@ struct Library {
     by_id: HashMap<String, usize>,
     search_text: Vec<String>,
     titles: Vec<String>,
-    counts: [usize; 6],
+    counts: [usize; Group::ALL.len()],
+    content: Vec<Option<Content>>,
+    listed: Vec<bool>,
+    translation_error: Option<String>,
     paths: Paths,
+}
+
+enum Content {
+    Quest(Box<QuestContent>),
+    Item(ItemContent),
+}
+
+fn media_collection(catalog: &mut Catalog, root: &Path) {
+    let source = |path: String| Provenance {
+        kind: SourceKind::LocalMedia,
+        path,
+        pointer: None,
+        build: None,
+    };
+    let add_error = |catalog: &mut Catalog, message: String| {
+        catalog.diagnostics.push(Diagnostic {
+            source: source(".".into()),
+            message,
+        })
+    };
+    let entries = match preview::canonical_root(root).and_then(|p| Ok(std::fs::read_dir(p)?)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            add_error(catalog, err.to_string());
+            return;
+        }
+    };
+    let mut assets = Vec::new();
+    for (i, entry) in entries.take(4097).enumerate() {
+        if i == 4096 {
+            add_error(
+                catalog,
+                "Eigener Medienordner: nur die ersten 4096 Einträge wurden geprüft.".into(),
+            );
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let relative = Path::new(&name);
+        if !preview::is_image_path(relative) && !audio::is_wav_path(relative) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() || preview::is_link_or_reparse(&meta) {
+            continue;
+        }
+        assets.push(Asset {
+            id: format!("local-media:{name}"),
+            name: name.clone(),
+            key: name.clone(),
+            kind: K::File,
+            status: AssetStatus::Inventoried,
+            source: source(name),
+            references: Vec::new(),
+            data: None,
+            size_bytes: Some(meta.len()),
+        });
+    }
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    catalog.assets.extend(assets);
 }
 
 impl Library {
     fn open(paths: Paths) -> Result<Self, String> {
-        let catalog = build_catalog(Path::new(paths.original.trim()), paths.reference())
+        let mut catalog = build_catalog(Path::new(paths.original.trim()), paths.reference())
             .map_err(|e| e.to_string())?;
+        if let Some(root) = paths.images() {
+            media_collection(&mut catalog, root);
+        }
+        let (texts, translation_error) =
+            match optional_path(&paths.translations).map(Localizations::load) {
+                Some(Ok(file)) => (Some(file), None),
+                Some(Err(e)) => (None, Some(format!("Übersetzungsdatei nicht geladen: {e}"))),
+                None => (None, None),
+            };
+        let index = match &texts {
+            Some(texts) => QuestContentIndex::with_localizations(&catalog, texts),
+            None => QuestContentIndex::new(&catalog),
+        };
+        let mut content = Vec::new();
+        let bundled_quests: HashSet<_> = catalog
+            .assets
+            .iter()
+            .filter(|a| a.kind == K::Quest && a.source.kind == SourceKind::ReferenceBundle)
+            .map(|a| a.key.as_str())
+            .collect();
+        let mut listed = Vec::new();
         let mut by_id = HashMap::new();
         let mut titles = Vec::new();
         let mut search_text = Vec::new();
-        let mut counts = [0; 6];
+        let mut counts = [0; Group::ALL.len()];
         for (i, a) in catalog.assets.iter().enumerate() {
             by_id.insert(a.id.clone(), i);
-            let title = d::title(&a.name, a.kind);
-            search_text.push(format!("{title} {} {}", a.key, a.source.path).to_lowercase());
+            let view = index
+                .quest(a)
+                .map(|q| Content::Quest(Box::new(q)))
+                .or_else(|| index.item(a).map(Content::Item));
+            let (caption, body, objective) = match &view {
+                Some(Content::Quest(q)) => (
+                    q.title.as_str(),
+                    q.description.as_deref().unwrap_or(""),
+                    q.objective.as_deref().unwrap_or(""),
+                ),
+                Some(Content::Item(item)) => (
+                    item.name.as_str(),
+                    item.description.as_deref().unwrap_or(""),
+                    "",
+                ),
+                None => (a.name.as_str(), "", ""),
+            };
+            let title = if caption == a.name {
+                d::title(caption, a.kind)
+            } else {
+                caption.to_owned()
+            };
+            search_text.push(format!("{title} {} {body} {objective}", a.key).to_lowercase());
             titles.push(title);
+            content.push(view);
+            let show = a.kind != K::Quest
+                || a.source.kind != SourceKind::ReferenceDerived
+                || !bundled_quests.contains(a.key.as_str());
+            listed.push(show);
             for (j, group) in Group::ALL.into_iter().enumerate() {
-                counts[j] += usize::from(group.matches(a));
+                counts[j] += usize::from(show && group.matches(a));
             }
         }
         Ok(Self {
@@ -119,6 +280,9 @@ impl Library {
             search_text,
             titles,
             counts,
+            content,
+            listed,
+            translation_error,
             paths,
         })
     }
@@ -140,6 +304,7 @@ struct Inspector {
     load_error: Option<String>,
     picture_job: Option<ImageJob>,
     picture: Option<Picture>,
+    audio: Option<audio::AudioViewer>,
     preview_error: Option<String>,
     query: String,
     group: Group,
@@ -148,6 +313,7 @@ struct Inspector {
     selected: Option<usize>,
     history: Vec<usize>,
     reset_scroll: bool,
+    scroll_offset: Option<f32>,
     settings_open: bool,
     notices_open: bool,
     raw_json: Option<String>,
@@ -181,7 +347,12 @@ impl Inspector {
                 match result {
                     Ok(library) => {
                         if self.library.is_none() && library.counts[0] == 0 {
-                            self.group = if library.counts[3] > 0 {
+                            self.group = if library
+                                .catalog
+                                .assets
+                                .iter()
+                                .any(|a| Group::Images.matches(a))
+                            {
                                 Group::Images
                             } else {
                                 Group::All
@@ -193,14 +364,25 @@ impl Inspector {
                             .map(|a| a.id.clone());
                         self.library = Some(library);
                         self.selected = None;
+                        self.audio = None;
+                        self.picture = None;
+                        self.picture_job = None;
                         self.history.clear();
                         self.refresh_list();
                         let choice = old
                             .as_ref()
                             .and_then(|id| self.library.as_ref()?.by_id.get(id))
                             .copied()
+                            .or_else(|| self.library.as_ref().and_then(|l| self.visible.iter().copied().find(|&i| {
+                                matches!(&l.content[i],Some(Content::Quest(q)) if q.objective.is_some() && q.rewards.iter().any(|r|r.kind==K::Item && r.target_id.is_some()))
+                            })))
                             .or_else(|| self.visible.first().copied());
                         if let Some(i) = choice {
+                            self.scroll_offset = self
+                                .visible
+                                .iter()
+                                .position(|&index| index == i)
+                                .map(|row| ROW * row as f32);
                             self.select(i, false, ctx);
                         }
                     }
@@ -244,10 +426,13 @@ impl Inspector {
         let terms: Vec<_> = q.split_whitespace().collect();
         self.visible
             .extend(l.catalog.assets.iter().enumerate().filter_map(|(i, a)| {
-                (self.group.matches(a) && terms.iter().all(|term| l.search_text[i].contains(term)))
-                    .then_some(i)
+                (l.listed[i]
+                    && self.group.matches(a)
+                    && terms.iter().all(|term| l.search_text[i].contains(term)))
+                .then_some(i)
             }));
         self.reset_scroll = true;
+        self.scroll_offset = None;
     }
 
     fn select(&mut self, i: usize, remember: bool, ctx: &egui::Context) {
@@ -265,24 +450,36 @@ impl Inspector {
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.raw_json = None;
         self.picture = None;
+        self.audio = None;
         self.preview_error = None;
         self.picture_job = None;
         let Some(l) = &self.library else { return };
         let a = &l.catalog.assets[i];
-        let original_image = a.source.kind == SourceKind::Original
+        if loose_wav(a)
+            && let Some(root) = l.paths.media_root(a.source.kind)
+        {
+            self.audio = Some(audio::AudioViewer::new(
+                ctx,
+                root,
+                Path::new(&a.source.path),
+            ));
+            return;
+        }
+        let loose_image = l.paths.media_root(a.source.kind).is_some()
             && a.kind == K::File
             && preview::is_image_path(Path::new(&a.source.path));
-        if !original_image && (a.data.is_none() || l.paths.images().is_none()) {
+        if !loose_image && (a.data.is_none() || l.paths.images().is_none()) {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.picture_job = Some(rx);
         let (path, key, name) = (a.source.path.clone(), a.key.clone(), a.name.clone());
         let paths = l.paths.clone();
+        let source_kind = a.source.kind;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = if original_image {
-                preview::Preview::load_local(Path::new(paths.original.trim()), Path::new(&path))
+            let result = if loose_image && let Some(root) = paths.media_root(source_kind) {
+                preview::Preview::load_local(root, Path::new(&path))
                     .map(|picture| Some((picture, false)))
             } else if let Some(root) = paths.images() {
                 preview::Preview::load_collection(root, &key, &name)
@@ -363,9 +560,14 @@ impl Inspector {
                         "Ordner mit Bundled und Servers",
                     ),
                     (
-                        "Eigene Bildsammlung (optional)",
+                        "Eigener Medienordner (optional)",
                         &mut self.paths.images,
-                        "PNG, JPEG, WebP mit genau passendem Asset-Namen",
+                        "Ordner mit PNG, JPEG, WebP oder WAV",
+                    ),
+                    (
+                        "Eigene Übersetzungsdatei (optional)",
+                        &mut self.paths.translations,
+                        "Pfad zur JSON-Datei mit Schlüssel und Text",
                     ),
                 ] {
                     ui.label(RichText::new(label).strong());
@@ -381,6 +583,13 @@ impl Inspector {
                         format!("Katalog konnte nicht neu geladen werden: {err}"),
                         d::AMBER,
                     );
+                }
+                if let Some(err) = self
+                    .library
+                    .as_ref()
+                    .and_then(|l| l.translation_error.as_ref())
+                {
+                    d::small(ui, err, d::AMBER);
                 }
                 load = ui
                     .add_enabled(
@@ -402,7 +611,7 @@ impl Inspector {
             ui.label(RichText::new("Bibliothek").size(21.0).strong());
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 38.0).max(150.0);
-                let changed = ui.add_sized([w, 32.0], egui::TextEdit::singleline(&mut self.query).hint_text("Namen, ID oder Pfad suchen")).changed();
+                let changed = ui.add_sized([w, 32.0], egui::TextEdit::singleline(&mut self.query).hint_text("Name, Text oder ID suchen")).changed();
                 if ui.add_enabled(!self.query.is_empty(), egui::Button::new("X")).on_hover_text("Suche leeren").clicked() { self.query.clear(); self.refresh_list(); }
                 else if changed { self.refresh_list(); }
             });
@@ -422,6 +631,7 @@ impl Inspector {
             d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
             ui.separator();
             let reset = std::mem::take(&mut self.reset_scroll);
+            let scroll_offset = self.scroll_offset.take();
             let Some(l) = &self.library else { return };
             let height = ui.available_height().max(1.0);
             if self.visible.is_empty() {
@@ -431,7 +641,7 @@ impl Inspector {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut area = egui::ScrollArea::vertical().id_salt("fixed-asset-list").auto_shrink([false, false]).max_height(height)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
-                if reset { area = area.vertical_scroll_offset(0.0); }
+                if reset || scroll_offset.is_some() { area = area.vertical_scroll_offset(scroll_offset.unwrap_or(0.0)); }
                 area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
                     for row in rows {
                         let i = self.visible[row];
@@ -446,6 +656,7 @@ impl Inspector {
             self.selected = None;
             self.picture_job = None;
             self.picture = None;
+            self.audio = None;
         }
     }
 
@@ -489,17 +700,24 @@ impl Inspector {
                     Tab::Overview => {
                         if let Some(picture) = &self.picture { show_picture(ui, picture); }
                         else if self.picture_job.is_some() { ui.spinner(); d::small(ui, "Bild wird gelesen.", d::MUTED); }
-                        else if a.data.is_some() {
+                        let linked_reward = match &l.content[index] {
+                            Some(Content::Quest(q)) => story_view::quest(ui,q,&a.references).and_then(|id|l.by_id.get(&id).copied()),
+                            Some(Content::Item(item)) => { story_view::item(ui,item,a.kind); None },
+                            None => None,
+                        };
+                        if let Some(audio) = &mut self.audio { audio.ui(ui); }
+                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
+                        else if l.content[index].is_none() && self.picture.is_none() && a.data.is_some() {
                             d::graph(ui, a);
                             d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);
-                        } else {
-                            ui.label(RichText::new(if a.kind == K::Container { "Container noch nicht lesbar" } else { "Keine Bildvorschau" }).size(21.0));
-                            d::small(ui, if a.kind == K::Container { "Dieser Eintrag wurde inventarisiert. Sein Inhalt wird nicht ausgelesen." } else { "Dieser Dateityp wird nicht als Bild dargestellt." }, d::MUTED);
+                        } else if l.content[index].is_none() && self.picture.is_none() && self.picture_job.is_none() && Group::Images.matches(a) {
+                            ui.label(RichText::new("Keine Bildvorschau").size(21.0));
                         }
                         if let Some(err) = &self.preview_error { d::small(ui, err, d::AMBER); }
                         ui.add_space(10.0);
                         ui.label(RichText::new("Direkte Beziehungen").size(19.0).strong());
-                        navigate = links(ui, a.references.iter().take(4), l);
+                        let direct = links(ui, a.references.iter().take(4), l);
+                        navigate = linked_reward.or(direct);
                         if a.references.len() > 4 && ui.button("Alle Verknüpfungen anzeigen").clicked() { self.tab = Tab::Links; }
                         if a.references.is_empty() { d::small(ui, "Keine Beziehungen in dieser Quelle erfasst.", d::MUTED); }
                     }
@@ -527,6 +745,8 @@ fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool 
     let p = ui.painter_at(rect);
     let (name, token, accent) = if Group::Images.matches(a) {
         ("Bild", "P", d::MINT)
+    } else if loose_wav(a) {
+        ("WAV-Ton", "S", d::MINT)
     } else {
         d::kind(a.kind)
     };
@@ -730,6 +950,7 @@ fn main() -> eframe::Result {
         original: arg(),
         reference: arg(),
         images: arg(),
+        translations: arg(),
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -784,7 +1005,14 @@ mod tests {
         let mut images = catalog.assets.iter().filter(|a| Group::Images.matches(a));
         let image = images.next().expect("synthetisches Bild in der Demo");
         assert_eq!(image.name, "DemoImage.png");
-        assert!(!Group::Files.matches(image));
+        assert!(Group::All.matches(image));
+        assert!(
+            catalog
+                .assets
+                .iter()
+                .filter(|a| a.kind == K::Container)
+                .all(|a| !Group::All.matches(a))
+        );
         assert!(images.next().is_none());
     }
 }
