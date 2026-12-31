@@ -59,16 +59,7 @@ impl Viewer {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Originaltexte aus der Spielinstallation")
-                .size(20.0)
-                .strong(),
-        );
-        d::small(
-            ui,
-            "Direkt aus BPC gelesen. Sprache und Zuordnung zu Questschlüsseln können noch unbekannt sein.",
-            d::MUTED,
-        );
+        ui.label(RichText::new("Originaltexte").size(20.0).strong());
         if let Some(rx) = &self.request {
             match rx.try_recv() {
                 Ok(Ok(rows)) => {

@@ -14,6 +14,8 @@ mod story_view;
 mod text_comparison;
 
 use design as d;
+#[path = "inspector/flag.rs"]
+mod flag;
 use eframe::egui::{self, RichText, vec2};
 use skysaga_inspector::original_locale::{Locale, OriginalLocales};
 use skysaga_inspector::quest_content::{
@@ -157,6 +159,14 @@ enum LanguageChoice {
     Technical,
 }
 impl LanguageChoice {
+    fn flag(self) -> Option<Locale> {
+        if let Self::Original(locale) = self {
+            Some(locale)
+        } else {
+            None
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Original(locale) => locale.label(),
@@ -620,17 +630,54 @@ impl Inspector {
                         }
                         if let Some(l) = &self.library {
                             let choices = l.languages();
-                            if choices.is_empty() {
-                                d::small(ui, "Keine Original-Sprachdaten", d::MUTED);
-                            } else {
+                            if !choices.is_empty() {
                                 let mut choice = l.language;
-                                egui::ComboBox::from_id_salt("game-language")
-                                    .selected_text(format!("Sprache: {}", choice.label()))
+                                let selection = egui::ComboBox::from_id_salt("game-language")
+                                    .width(54.0)
+                                    .selected_text("")
                                     .show_ui(ui, |ui| {
                                         for item in choices {
-                                            ui.selectable_value(&mut choice, item, item.label());
+                                            let response = ui.add_sized(
+                                                [ui.available_width(), 26.0],
+                                                egui::Button::selectable(choice == item, ""),
+                                            );
+                                            flag::paint(
+                                                ui.painter(),
+                                                egui::Rect::from_center_size(
+                                                    response.rect.center(),
+                                                    vec2(26.0, 17.0),
+                                                ),
+                                                item.flag(),
+                                            );
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::selected(
+                                                    egui::WidgetType::SelectableLabel,
+                                                    true,
+                                                    item == choice,
+                                                    item.label(),
+                                                )
+                                            });
+                                            if response.on_hover_text(item.label()).clicked() {
+                                                choice = item;
+                                            }
                                         }
                                     });
+                                let button = selection.response;
+                                let center =
+                                    egui::pos2(button.rect.left() + 18.0, button.rect.center().y);
+                                flag::paint(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(center, vec2(26.0, 17.0)),
+                                    choice.flag(),
+                                );
+                                button.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::ComboBox,
+                                        true,
+                                        choice.label(),
+                                    )
+                                });
+                                button.on_hover_text(format!("Sprache: {}", choice.label()));
                                 if choice != l.language {
                                     new_language = Some(choice);
                                 }
@@ -922,7 +969,7 @@ fn asset_row(ui: &mut egui::Ui, a: &Asset, title: &str, selected: bool) -> bool 
         d::TEXT,
     );
     let sub = if a.kind == K::TextEntry {
-        format!("Text-ID 0x{}  /  Sprachvergleich", a.key)
+        format!("Text-ID 0x{}", a.key)
     } else {
         format!("{}  /  {}", name, d::source(a.source.kind))
     };

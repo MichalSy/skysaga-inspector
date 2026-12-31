@@ -1,5 +1,5 @@
-use super::design as d;
-use eframe::egui::{self, RichText};
+use super::{design as d, flag};
+use eframe::egui;
 use skysaga_inspector::{
     Asset, AssetKind, AssetStatus, Catalog, Provenance, SourceKind,
     original_locale::{Locale, OriginalLocales, text_id},
@@ -122,70 +122,26 @@ pub fn search_body(asset: &Asset, locales: &OriginalLocales) -> String {
 
 pub fn show(ui: &mut egui::Ui, asset: &Asset, locales: &OriginalLocales, selected: Option<Locale>) {
     let Some(id) = id(asset) else { return };
-    let keys = asset
-        .data
-        .as_ref()
-        .and_then(|v| v.get("keys"))
-        .and_then(serde_json::Value::as_array);
-    if keys.is_none_or(Vec::is_empty) {
-        d::small(
-            ui,
-            "Für diese ID ist kein symbolischer Schlüssel belegt.",
-            d::MUTED,
-        );
-    }
-    d::small(ui, format!("Text-ID 0x{id:08X} · {id}"), d::MUTED);
-    d::small(
-        ui,
-        "Alle zugeordneten Sprachfassungen aus der Installation. Spielvorlagen bleiben mit ihren Platzhaltern sichtbar.",
-        d::MUTED,
-    );
     let mut languages: Vec<_> = locales.available().collect();
     languages.sort_by_key(|&locale| (Some(locale) != selected, locale != Locale::En, locale));
-    let columns = if ui.available_width() >= 600.0 { 2 } else { 1 };
-    for row in languages.chunks(columns) {
-        ui.columns(columns, |cells| {
-            for (cell, &locale) in cells.iter_mut().zip(row) {
-                language_card(cell, locales, id, locale, selected);
-            }
-        });
-    }
-}
-
-fn language_card(
-    ui: &mut egui::Ui,
-    locales: &OriginalLocales,
-    id: u32,
-    locale: Locale,
-    selected: Option<Locale>,
-) {
-    egui::Frame::new()
-        .fill(d::CARD)
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(locale.label()).strong().color(
-                    if Some(locale) == selected {
-                        d::MINT
-                    } else {
-                        d::TEXT
-                    },
-                ));
-                if locales.exact(locale, id).is_none() && locales.resolve_id(locale, id).is_some() {
-                    d::small(ui, "Englischer Ersatz", d::AMBER);
+    for locale in languages {
+        ui.horizontal_top(|ui| {
+            flag::show(ui, locale);
+            ui.vertical(|ui| {
+                if let Some(value) = locales.resolve_id(locale, id) {
+                    let text: String = value
+                        .text
+                        .chars()
+                        .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
+                        .collect();
+                    ui.add(egui::Label::new(text).selectable(true));
+                    if value.english_fallback {
+                        d::small(ui, "Englischer Ersatz", d::AMBER);
+                    }
+                } else {
+                    ui.label("-").on_hover_text("Keine Fassung verfügbar");
                 }
             });
-            if let Some(value) = locales.resolve_id(locale, id) {
-                let text: String = value
-                    .text
-                    .chars()
-                    .filter(|c| !matches!(*c, '\u{200b}' | '\u{feff}'))
-                    .collect();
-                ui.add(egui::Label::new(text).selectable(true));
-            } else {
-                d::small(ui, "Keine Fassung verfügbar", d::MUTED);
-            }
         });
+    }
 }
