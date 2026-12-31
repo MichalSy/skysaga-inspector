@@ -214,6 +214,10 @@ impl<'a> QuestContentIndex<'a> {
                 resource,
                 landmark_key.as_deref(),
                 |nested| {
+                    if let Some(action) = nested.strip_prefix("control:") {
+                        let key = format!("control:{}", action.trim().to_lowercase());
+                        return self.localizations?.get(&key).map(str::to_owned);
+                    }
                     let (text, fallback) = self.translate(nested)?;
                     english_fallback |= fallback;
                     Some(text)
@@ -442,6 +446,30 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
             let Some((token, after)) = tail.split_once('}') else {
                 break;
             };
+            if token.starts_with("control:") {
+                let binding = if self.remaining > 0 {
+                    self.remaining -= 1;
+                    (self.resolve)(token)
+                } else {
+                    None
+                };
+                if let Some(binding) = binding {
+                    append_bounded(out, prefix);
+                    append_bounded(out, &clean_text(&binding));
+                } else if let (Some(before_hint), Some(after_hint)) = (
+                    prefix.trim_end().strip_suffix('('),
+                    after.trim_start().strip_prefix(')'),
+                ) {
+                    append_bounded(out, without_control_connector(before_hint));
+                    rest = after_hint;
+                    continue;
+                } else {
+                    append_bounded(out, prefix);
+                    append_bounded(out, "[…]");
+                }
+                rest = after;
+                continue;
+            }
             append_bounded(out, prefix);
             let mut replaced = false;
             match token {
@@ -480,6 +508,24 @@ impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
         }
         append_bounded(out, rest);
     }
+}
+
+fn without_control_connector(text: &str) -> &str {
+    let text = text.trim_end();
+    [
+        " avec",
+        " with",
+        " mit",
+        " mittels",
+        " con",
+        " com",
+        " cu",
+        " za pomocą",
+    ]
+    .into_iter()
+    .find_map(|word| text.strip_suffix(word))
+    .unwrap_or(text)
+    .trim_end()
 }
 
 fn append_bounded(out: &mut String, text: &str) {
@@ -609,6 +655,27 @@ mod tests {
         });
         assert_eq!(value, "[…]");
         assert_eq!(calls, MAX_TEMPLATE_DEPTH);
+    }
+
+    #[test]
+    fn unresolved_control_removes_only_its_optional_hint() {
+        let marked = "Öffne die Übersicht mit ({control: Test Action}).";
+        assert_eq!(
+            render_template(marked, None, None, None, |_| None),
+            "Öffne die Übersicht."
+        );
+        assert_eq!(
+            render_template(marked, None, None, None, |key| (key
+                == "control: Test Action")
+                .then(|| "F8".into())),
+            "Öffne die Übersicht mit (F8)."
+        );
+        assert_eq!(
+            render_template("{control: Test Action} drücken", None, None, None, |_| {
+                None
+            }),
+            "[…] drücken"
+        );
     }
 
     fn asset(key: &str, kind: AssetKind, data: Value) -> Asset {

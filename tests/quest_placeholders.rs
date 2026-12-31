@@ -18,6 +18,20 @@ fn renders_the_actual_relic_quest_chest_landmark() {
     );
     let catalog = build_catalog(&original, Some(&reference)).unwrap();
     let locales = OriginalLocales::load(&original, &catalog);
+    let controls = catalog
+        .assets
+        .iter()
+        .find(|a| {
+            a.kind == AssetKind::Quest
+                && a.source.kind == SourceKind::ReferenceBundle
+                && a.key == "FTUE_GetArmour_02"
+        })
+        .unwrap();
+    let title = QuestContentIndex::with_language(&catalog, &locales, Locale::De, None)
+        .quest(controls)
+        .unwrap()
+        .title;
+    assert_eq!(title, "Öffne dein Inventar");
     let quest = catalog
         .assets
         .iter()
