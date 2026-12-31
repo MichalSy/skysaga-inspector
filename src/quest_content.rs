@@ -375,30 +375,78 @@ fn render_template(
     text: &str,
     required: Option<u64>,
     resource: Option<&str>,
-    mut resolve: impl FnMut(&str) -> Option<String>,
+    resolve: impl FnMut(&str) -> Option<String>,
 ) -> String {
-    let clean = clean_text(text);
     let mut display = String::new();
-    let mut rest = clean.as_str();
-    while let Some((prefix, tail)) = rest.split_once('{') {
-        let Some((token, after)) = tail.split_once('}') else {
-            break;
-        };
-        display.push_str(prefix);
-        let replacement = match token {
-            "required" => required.map(|n| n.to_string()),
-            "resource" => resource.map(str::to_owned),
-            key => key.strip_prefix("string:").and_then(&mut resolve),
-        };
-        if let Some(value) = replacement {
-            display.push_str(&value);
-        } else {
-            display.push_str("[…]");
-        }
-        rest = after;
+    Template {
+        required,
+        resource,
+        resolve,
+        remaining: 128,
     }
-    display.push_str(rest);
+    .expand(text, 0, &mut display);
     display.trim().to_owned()
+}
+
+struct Template<'a, F> {
+    required: Option<u64>,
+    resource: Option<&'a str>,
+    resolve: F,
+    remaining: usize,
+}
+
+const MAX_TEMPLATE_DEPTH: usize = 8;
+const MAX_RENDERED_BYTES: usize = 32 * 1024;
+
+impl<F: FnMut(&str) -> Option<String>> Template<'_, F> {
+    fn expand(&mut self, text: &str, depth: usize, out: &mut String) {
+        let clean = clean_text(text);
+        let mut rest = clean.as_str();
+        while out.len() < MAX_RENDERED_BYTES {
+            let Some((prefix, tail)) = rest.split_once('{') else {
+                break;
+            };
+            let Some((token, after)) = tail.split_once('}') else {
+                break;
+            };
+            append_bounded(out, prefix);
+            let mut replaced = false;
+            match token {
+                "required" => {
+                    if let Some(n) = self.required {
+                        append_bounded(out, &n.to_string());
+                        replaced = true;
+                    }
+                }
+                "resource" => {
+                    if let Some(resource) = self.resource {
+                        append_bounded(out, resource);
+                        replaced = true;
+                    }
+                }
+                nested if depth < MAX_TEMPLATE_DEPTH && self.remaining > 0 => {
+                    if let Some(key) = nested.strip_prefix("string:") {
+                        self.remaining -= 1;
+                        if let Some(value) = (self.resolve)(key) {
+                            self.expand(&value, depth + 1, out);
+                            replaced = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !replaced {
+                append_bounded(out, "[…]");
+            }
+            rest = after;
+        }
+        append_bounded(out, rest);
+    }
+}
+
+fn append_bounded(out: &mut String, text: &str) {
+    let len = text.len().min(MAX_RENDERED_BYTES.saturating_sub(out.len()));
+    out.push_str(&text[..text.floor_char_boundary(len)]);
 }
 
 fn field(data: &Value, pointer: &str) -> Option<String> {
@@ -501,6 +549,29 @@ mod tests {
     use super::*;
     use crate::{AssetStatus, Provenance};
     use serde_json::json;
+
+    #[test]
+    fn resolves_nested_text_keys_and_stops_cycles() {
+        let rendered =
+            render_template(
+                "Berge {string:TEST_MATERIAL} Erz.",
+                None,
+                None,
+                |key| match key {
+                    "TEST_MATERIAL" => Some("{string:TEST_COLOR}".into()),
+                    "TEST_COLOR" => Some("Schwarz".into()),
+                    _ => None,
+                },
+            );
+        assert_eq!(rendered, "Berge Schwarz Erz.");
+        let mut calls = 0;
+        let value = render_template("{string:CYCLE}", None, None, |_| {
+            calls += 1;
+            Some("{string:CYCLE}".into())
+        });
+        assert_eq!(value, "[…]");
+        assert_eq!(calls, MAX_TEMPLATE_DEPTH);
+    }
 
     fn asset(key: &str, kind: AssetKind, data: Value) -> Asset {
         Asset {

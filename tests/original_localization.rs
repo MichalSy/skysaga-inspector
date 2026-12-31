@@ -44,6 +44,27 @@ fn reads_quest_texts_in_all_nine_languages() {
     assert_ne!(read(Locale::De).title, read(Locale::En).title);
 
     let german = QuestContentIndex::with_language(&catalog, &localized, Locale::De, None);
+    let arctic = catalog
+        .assets
+        .iter()
+        .find(|a| {
+            a.kind == AssetKind::Quest
+                && a.source.kind == SourceKind::ReferenceBundle
+                && a.key == "AQ_Arctic_Mastery_01_Step_04"
+        })
+        .unwrap();
+    let arctic = german.quest(arctic).unwrap();
+    assert!(
+        arctic.title.contains("Schwarz") && !arctic.title.contains("{string:"),
+        "{}",
+        arctic.title
+    );
+    assert!(
+        arctic
+            .description
+            .as_deref()
+            .is_some_and(|text| text.contains("Schwarz") && !text.contains("{string:"))
+    );
     let crystal = catalog
         .assets
         .iter()

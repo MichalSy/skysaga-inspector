@@ -29,6 +29,19 @@ pub enum Locale {
 }
 
 impl Locale {
+    fn detected_code(self) -> Lang {
+        match self {
+            Self::En => Lang::Eng,
+            Self::De => Lang::Deu,
+            Self::Es => Lang::Spa,
+            Self::Fr => Lang::Fra,
+            Self::It => Lang::Ita,
+            Self::Ko => Lang::Kor,
+            Self::Pl => Lang::Pol,
+            Self::Pt => Lang::Por,
+            Self::Ro => Lang::Ron,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::En => "Englisch",
@@ -163,7 +176,8 @@ impl OriginalLocales {
         let mut ambiguous: BTreeMap<Locale, HashSet<u32>> = BTreeMap::new();
         for Family { ids, variants } in families {
             result.ids.extend(ids.iter().copied());
-            let labels = classify_family(&variants);
+            let known = result.available().map(Locale::detected_code).collect();
+            let labels = classify_family(&variants, known);
             for (locale, pos) in labels {
                 let table = result.tables.entry(locale).or_default();
                 let conflicts = ambiguous.entry(locale).or_default();
@@ -266,7 +280,7 @@ fn detect(text: &str) -> Option<(Locale, f64)> {
     (candidate.confidence() >= 0.25).then_some((language, candidate.confidence()))
 }
 
-fn classify_family(variants: &[Vec<String>]) -> BTreeMap<Locale, usize> {
+fn classify_family(variants: &[Vec<String>], known: Vec<Lang>) -> BTreeMap<Locale, usize> {
     let mut output = BTreeMap::new();
     if variants.is_empty() {
         return output;
@@ -310,6 +324,8 @@ fn classify_family(variants: &[Vec<String>]) -> BTreeMap<Locale, usize> {
         output.insert(Locale::En, idx);
     }
     let mut best: BTreeMap<Locale, (usize, f64)> = BTreeMap::new();
+    let short_probe_detector =
+        (known.len() >= 3).then(|| whatlang::Detector::with_allowlist(known));
     for (idx, v) in variants.iter().enumerate() {
         if Some(idx) == english {
             continue;
@@ -318,7 +334,18 @@ fn classify_family(variants: &[Vec<String>]) -> BTreeMap<Locale, usize> {
         let guess = if korean[idx] {
             Some((Locale::Ko, 1.0))
         } else {
-            detect(&probe)
+            detect(&probe).or_else(|| {
+                // Short word lists may be ambiguous in isolation. Only retry an
+                // inconclusive result against languages found in other families.
+                if whatlang::detect(&probe)?.confidence() >= 0.25 {
+                    return None;
+                }
+                let candidate = short_probe_detector.as_ref()?.detect(&probe)?;
+                (candidate.confidence() >= 0.55).then_some((
+                    Locale::from_detected(candidate.lang())?,
+                    candidate.confidence(),
+                ))
+            })
         };
         let Some((locale, confidence)) = guess else {
             continue;
