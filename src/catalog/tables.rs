@@ -40,7 +40,10 @@ impl Table {
     }
 }
 
-pub(super) fn load(catalog: &mut Catalog, root: &Path) {
+pub(super) fn load(
+    catalog: &mut Catalog,
+    root: &Path,
+) -> HashMap<String, Option<(String, Provenance)>> {
     const GEO_TABLES: &[(&str, Table)] = &[
         ("JobChallenges", Table::BundleQuest),
         ("Resources", Table::Resource),
@@ -78,6 +81,7 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
             &[("Adventures", Table::DerivedAdventure)],
         ),
     ];
+    let mut meshes = HashMap::new();
     for &(kind, path, tables) in SOURCES {
         let origin = source(kind, path, Some(REFERENCE_BUILD));
         let mut json = match read_json(root, path) {
@@ -88,6 +92,36 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
             }
         };
         if path == "Bundled/36731/GeoData.json" {
+            let mut known_meshes = HashMap::<&str, usize>::new();
+            for row in json["ExportedMeshInfos"].as_array().into_iter().flatten() {
+                if let Some(key) = row.get("Name").and_then(Value::as_str) {
+                    *known_meshes.entry(key).or_default() += 1;
+                }
+            }
+            for (i, row) in json["ExportedEntityInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(MAX_ROWS)
+                .enumerate()
+            {
+                let (Some(name), Some(mesh)) = (
+                    row.get("Name").and_then(Value::as_str),
+                    row.get("Mesh").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let link = (known_meshes.get(mesh) == Some(&1)).then(|| {
+                    (
+                        mesh.to_owned(),
+                        at(&origin, format!("/ExportedEntityInfos/{i}/Mesh")),
+                    )
+                });
+                meshes
+                    .entry(name.to_owned())
+                    .and_modify(|v| *v = None)
+                    .or_insert(link);
+            }
             media::load_geo(catalog, &origin, &mut json);
         }
         for &(name, table) in tables {
@@ -132,6 +166,7 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
             }
         }
     }
+    meshes
 }
 
 fn read_json(root: &Path, path: &str) -> Result<Value, String> {

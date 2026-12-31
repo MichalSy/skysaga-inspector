@@ -24,6 +24,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
     inventory(&mut catalog, &original);
     inventory_bpc_assets(&mut catalog, &original);
     inventory_bpc_ui(&mut catalog, &original);
+    let mut meshes = HashMap::new();
     if let Some(path) = reference {
         match root(path) {
             Ok(path) if catalog.build.is_none_or(|build| build == REFERENCE_BUILD) => {
@@ -34,7 +35,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
                         "Originalbuild unbekannt; Referenzen gehören separat zu Build 36731",
                     );
                 }
-                tables::load(&mut catalog, &path);
+                meshes = tables::load(&mut catalog, &path);
                 media::load(&mut catalog, &path);
             }
             Ok(_) => note(
@@ -53,7 +54,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
         .assets
         .sort_by(|a, b| (a.kind, &a.key, &a.id).cmp(&(b.kind, &b.key, &b.id)));
     resolve(&mut catalog.assets);
-    texture_keys::apply(&mut catalog.assets);
+    texture_keys::apply(&mut catalog.assets, &meshes);
     Ok(catalog)
 }
 

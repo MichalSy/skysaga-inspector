@@ -30,7 +30,7 @@ fn reads_quest_texts_in_all_nine_languages() {
         })
         .count();
     assert!(
-        linked_icons >= 640,
+        linked_icons >= 970,
         "nur {linked_icons} eindeutige Item-Icons"
     );
     let localized = OriginalLocales::load(&original, &catalog);
@@ -92,6 +92,25 @@ fn reads_quest_texts_in_all_nine_languages() {
         "t_drop_Coins_icon",
         "D39236A4FBAA149D",
     );
+    for (key, icon, resource_id) in [
+        (
+            "Chest_Golden",
+            "t_devi_chest_blacksmith_major_icon",
+            "4D6269A1410EDEED",
+        ),
+        (
+            "Weapon_Arctic_Exile_Axe_0",
+            "t_tool_Arctic_Exile_Axe_0_icon",
+            "6DF47D4BFB9A359F",
+        ),
+    ] {
+        let item = catalog
+            .assets
+            .iter()
+            .find(|a| a.kind == AssetKind::Item && a.key == key)
+            .unwrap();
+        verify_icon(&item.id, icon, resource_id);
+    }
 
     let german = QuestContentIndex::with_language(&catalog, &localized, Locale::De, None);
     let collect_iron = catalog

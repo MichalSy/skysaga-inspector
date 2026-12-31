@@ -19,7 +19,7 @@ fn texture_id(name: &str) -> u64 {
     value
 }
 
-pub(super) fn apply(assets: &mut [Asset]) {
+pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(String, Provenance)>>) {
     let mut ids = HashMap::<u64, Option<usize>>::new();
     let mut candidates = HashSet::<String>::new();
     let mut icons = Vec::new();
@@ -89,13 +89,54 @@ pub(super) fn apply(assets: &mut [Asset]) {
             };
             assets[j].key.eq_ignore_ascii_case(key).then_some(j)
         });
-        let Some(j) = matches.next() else { continue };
+        let direct = matches.next();
         if matches.next().is_some() {
             continue;
         }
+        let (j, source) = if let Some(j) = direct {
+            (j, assets[i].source.clone())
+        } else {
+            let mut candidates = Vec::new();
+            if let Some((mesh, source)) = meshes.get(&assets[i].key).and_then(Option::as_ref)
+                && let Some(suffix) = mesh.strip_prefix("o_")
+            {
+                candidates.push((format!("t_{suffix}_icon"), source.clone()));
+            }
+            if assets[i]
+                .data
+                .as_ref()
+                .and_then(|v| v.get("ObjectType"))
+                .and_then(Value::as_str)
+                == Some("Tool")
+                && let Some(weapon) = assets[i].key.strip_prefix("Weapon_")
+            {
+                candidates.push((format!("t_tool_{weapon}_icon"), assets[i].source.clone()));
+            }
+            let mut verified = candidates.into_iter().filter_map(|(key, source)| {
+                let Some(Some(j)) = ids.get(&texture_id(&key)).copied() else {
+                    return None;
+                };
+                let data = assets[j].data.as_ref()?;
+                if data.get("name_origin").is_some()
+                    || !data
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&key))
+                {
+                    return None;
+                }
+                Some((j, source))
+            });
+            let Some(candidate) = verified.next() else {
+                continue;
+            };
+            if verified.any(|(j, _)| j != candidate.0) {
+                continue;
+            }
+            candidate
+        };
         let target_key = assets[j].key.clone();
         let target_id = assets[j].id.clone();
-        let source = assets[i].source.clone();
         assets[i].references.push(Reference {
             pointer: "/image/icon".into(),
             source,
