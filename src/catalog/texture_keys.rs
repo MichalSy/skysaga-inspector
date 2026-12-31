@@ -52,6 +52,33 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
             collect(data, &mut candidates);
         }
     }
+    // Ohne Manifest belegt erst das Paar aus Sprite und gleich großer Maske
+    // den aus der exportierten Mesh-Referenz gebildeten Namen.
+    let mut paired = HashSet::new();
+    let mut paired_masks = HashSet::new();
+    for (i, _) in &icons {
+        let Some((mesh, _)) = meshes.get(&assets[*i].key).and_then(Option::as_ref) else {
+            continue;
+        };
+        let Some(suffix) = mesh.strip_prefix("o_") else {
+            continue;
+        };
+        let key = format!("t_{suffix}_icon");
+        let mask = format!("{key}_mask");
+        let id = texture_id(&key);
+        let mask_id = texture_id(&mask);
+        let (Some(Some(sprite)), Some(Some(mask_index))) =
+            (ids.get(&id).copied(), ids.get(&mask_id).copied())
+        else {
+            continue;
+        };
+        if icon_pair(&assets[sprite], &key, &assets[mask_index], &mask) {
+            paired.insert(id);
+            paired_masks.insert(mask_id);
+            candidates.insert(key);
+            candidates.insert(mask);
+        }
+    }
     let mut names = HashMap::<usize, Option<String>>::new();
     for key in candidates {
         let Some(Some(i)) = ids.get(&texture_id(&key)).copied() else {
@@ -78,7 +105,13 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
             continue;
         }
         data.insert("name".into(), Value::String(key.clone()));
-        data.insert("name_origin".into(), Value::String("resource_id".into()));
+        let id = texture_id(&key);
+        let origin = if paired.contains(&id) || paired_masks.contains(&id) {
+            "model_icon_pair"
+        } else {
+            "resource_id"
+        };
+        data.insert("name_origin".into(), Value::String(origin.into()));
         assets[i].name = key.clone();
         assets[i].key = key;
     }
@@ -113,11 +146,12 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
                 candidates.push((format!("t_tool_{weapon}_icon"), assets[i].source.clone()));
             }
             let mut verified = candidates.into_iter().filter_map(|(key, source)| {
-                let Some(Some(j)) = ids.get(&texture_id(&key)).copied() else {
+                let id = texture_id(&key);
+                let Some(Some(j)) = ids.get(&id).copied() else {
                     return None;
                 };
                 let data = assets[j].data.as_ref()?;
-                if data.get("name_origin").is_some()
+                if (data.get("name_origin").is_some() && !paired.contains(&id))
                     || !data
                         .get("name")
                         .and_then(Value::as_str)
@@ -160,6 +194,24 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
             }
         }
     }
+}
+
+fn icon_pair(sprite: &Asset, key: &str, mask: &Asset, mask_key: &str) -> bool {
+    let (Some(s), Some(m)) = (&sprite.data, &mask.data) else {
+        return false;
+    };
+    let agrees = |v: &Value, name: &str| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|n| n.eq_ignore_ascii_case(name))
+    };
+    sprite.source.path == mask.source.path
+        && agrees(s, key)
+        && agrees(m, mask_key)
+        && ["width", "height"].into_iter().all(|field| {
+            let size = s.get(field).and_then(Value::as_u64);
+            size.is_some_and(|n| n > 0) && size == m.get(field).and_then(Value::as_u64)
+        })
 }
 
 fn collect(data: &Value, names: &mut HashSet<String>) {

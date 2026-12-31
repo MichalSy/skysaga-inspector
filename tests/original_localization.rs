@@ -30,7 +30,7 @@ fn reads_quest_texts_in_all_nine_languages() {
         })
         .count();
     assert!(
-        linked_icons >= 970,
+        linked_icons >= 1220,
         "nur {linked_icons} eindeutige Item-Icons"
     );
     let localized = OriginalLocales::load(&original, &catalog);
@@ -102,6 +102,11 @@ fn reads_quest_texts_in_all_nine_languages() {
             "Weapon_Arctic_Exile_Axe_0",
             "t_tool_Arctic_Exile_Axe_0_icon",
             "6DF47D4BFB9A359F",
+        ),
+        (
+            "Armour_Arctic_Exile_Heavy_1_Arms",
+            "t_gear_Arctic_Exile_Heavy_1_Arms_icon",
+            "F42CD4FB374BF342",
         ),
     ] {
         let item = catalog
