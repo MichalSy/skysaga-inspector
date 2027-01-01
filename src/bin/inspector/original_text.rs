@@ -1,15 +1,13 @@
-use super::{design as d, preview};
+use super::assets::Index;
+use super::{design as d, load_job::LoadJob};
 use eframe::egui::{self, RichText};
-use skysaga_inspector::bpc::{Archive, TextRow};
-use std::{
-    path::Path,
-    sync::mpsc::{self, Receiver, TryRecvError},
-};
+use skysaga_inspector::{bpc::TextRow, bpc_assets::Resource};
+use std::sync::Arc;
 
 const PAGE: usize = 50;
 
 pub struct Viewer {
-    request: Option<Receiver<Result<Vec<TextRow>, String>>>,
+    request: Option<LoadJob<Vec<TextRow>>>,
     rows: Vec<TextRow>,
     matches: Vec<usize>,
     error: Option<String>,
@@ -18,22 +16,15 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(ctx: &egui::Context, root: &Path, relative: &Path, row: usize) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let (root, relative, ctx) = (root.to_owned(), relative.to_owned(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = (|| {
-                let root = preview::canonical_root(&root).map_err(|e| e.to_string())?;
-                let (path, _) =
-                    preview::checked_file(&root, &relative).map_err(|e| e.to_string())?;
-                let mut archive = Archive::open(&path).map_err(|e| e.to_string())?;
-                archive.read_text(row).map_err(|e| e.to_string())
-            })();
-            let _ = tx.send(result);
-            ctx.request_repaint();
+    pub fn new(ctx: &egui::Context, index: Arc<Index>, source: Resource) -> Self {
+        let job = LoadJob::start(ctx, move |cancel| {
+            index
+                .loader(cancel)?
+                .text(&source)
+                .map_err(|e| e.to_string())
         });
         Self {
-            request: Some(rx),
+            request: Some(job),
             rows: Vec::new(),
             matches: Vec::new(),
             error: None,
@@ -60,25 +51,18 @@ impl Viewer {
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Originaltexte").size(20.0).strong());
-        if let Some(rx) = &self.request {
-            match rx.try_recv() {
-                Ok(Ok(rows)) => {
+        if let Some(job) = &self.request {
+            let Some(result) = job.poll() else {
+                ui.spinner();
+                return;
+            };
+            self.request = None;
+            match result {
+                Ok(rows) => {
                     self.rows = rows;
-                    self.request = None;
                     self.filter();
                 }
-                Ok(Err(error)) => {
-                    self.error = Some(error);
-                    self.request = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.request = None;
-                    self.error = Some("Lesevorgang abgebrochen".into());
-                }
-                Err(TryRecvError::Empty) => {
-                    ui.spinner();
-                    return;
-                }
+                Err(error) => self.error = Some(error),
             }
         }
         if let Some(err) = &self.error {

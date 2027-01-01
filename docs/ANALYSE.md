@@ -4,7 +4,7 @@ Die folgende Bestandsaufnahme beschreibt den Ausgangspunkt. Neuere, direkt an Bu
 
 ## Ergebnis in Kürze
 
-Für Alpha 10 Build 36731 liest der Inspektor Texte, Modellgeometrie, Texturen und Bewegungsdaten aus der Originalinstallation. Lesbare Tabellen aus den Referenzprojekten ergänzen unter anderem Varianten, Entitätsnamen und Animationsgruppen. Jeder Verweis wird getrennt geprüft.
+Für Alpha 10 Build 36731 verwenden CLI und Desktop dieselbe Inventur der Originalarchive. Sie verknüpft Text-IDs, Entitätsknoten, Modelle, Texturen, Materialtabellen und Animationen. Die Referenzprojekte dienen nur der Dokumentation und dem Vergleich.
 
 ## Lokal vorgefunden
 
@@ -19,7 +19,7 @@ Für Alpha 10 Build 36731 liest der Inspektor Texte, Modellgeometrie, Texturen u
 
 ## Asset-Landkarte
 
-Die C#-Referenz trennt buildbezogene Dateien in `Bundled/36731/` von abgeleiteten Tabellen unter `Servers/Alpha10/SkySaga.Game/Data/`. Die Pfade bleiben getrennte Quellen im Katalog. Die Bundle-Beschreibung (lokal: `ref-projects/skysaga-csharp/Bundled/README.md`) erklärt die vorgesehenen Datenrollen.
+Die folgenden Quellen aus der C#-Referenz beschreiben frühere Vergleiche. Der Inspektor öffnet sie weder beim Start noch bei der Vorschau.
 
 | Assetklasse | Einstieg | Vorschau und offene Fragen |
 | --- | --- | --- |
@@ -27,9 +27,9 @@ Die C#-Referenz trennt buildbezogene Dateien in `Bundled/36731/` von abgeleitete
 | Quests, Händler und Belohnungen | `GeoData.json`, `Tools/maps/make_adventure_quests.py`, `make_quest_vendors.py`, Quest-Wiki | Ziele, Belohnungen und Abhängigkeiten. Quelle pro Feld ausweisen: Originaldefinition oder Serverableitung. |
 | Level, Biome und Voxel | Originalbanken von Build 36731, insbesondere `Client/Data/ResBank_0001.bpc` mit `SectorWorldDef` in Zeile 3915 | [Levelanalyse und CLI](LEVELS-36731.md) für Oberflächen, Vorlagen und Platzierungsregeln. Der Level Explorer zeigt eine begehbare Rekonstruktion des Waldpanoramas. Die Form einer Originalinsel aus einem Seed bleibt offen. |
 | Kreaturen, Gegner, Ausrüstung und Kleidung | `Entities.json`, GeoData, `make_creature_ai.py`, `make_creature_loadouts.py`, `make_customisations.py`, `make_item_entities.py` | Definitionen, Komponenten, Ausrüstung und Zahlenwerte anzeigen. Verweise auf Modelle oder Varianten nicht mit vorhandenen Vorschauen verwechseln. |
-| Modelle, Animationen und Materialien | `Client/Data/ResBank_*.bpc`, optional `Bundled/36731/GeoData.json` | Modellbaum aus technischen Schlüsseln, Originalsymbole aus den Archiven, Originalgeometrie und Farbtexturen im Viewer mit gemeinsamer Auswahl für Posen und Animationen. Die [Checkliste](BPC-36731.md#körperteile-und-features) kombiniert starre und gewichtete Teile von Objekten, Kreaturen und Spielerfiguren. Additive Clips ohne gesicherte Grundpose bleiben offen. |
+| Modelle, Animationen und Materialien | `Client/Data/ResBank_*.bpc` | [Körperteile und Features](BPC-36731.md#körperteile-und-features) aus Sektoren, Geometrie und Bewegungen. |
 | Texturen, Icons, Grafiken und Effekte | BPC-Typ 0 und Bildverweise aus Materialien und UI | BGRA und BC1 bis BC3 sind lesbar. Die Shader des Spiels werden nicht ausgeführt. |
-| Audio und Musik | `WWiseCatalogue.json` laut Bundle-Beschreibung mit Bankpfaden und Sound-Zuordnungen; `Tools/AudioExtractor/` als Referenz | Soundereignis, Bank und ID sind von der Audiodatei zu unterscheiden. Keine Originalwiedergabe verifiziert. Vorschau zunächst mit synthetischem WAV prüfen. |
+| Audio und Musik | `WWiseCatalogue.json` laut Bundle-Beschreibung mit Bankpfaden und Sound-Zuordnungen; `Tools/AudioExtractor/` als Referenz | Soundereignis, Bank und ID sind von der Audiodatei zu unterscheiden. Keine Originalwiedergabe verifiziert. Lokale WAV-Dateien können direkt abgespielt werden. |
 | Sonstige Definitionen | Rezepte, Loot, Jobs und Emotes in GeoData und Generatoren unter `Tools/maps/` | Auch unbekannte Tabellen auflisten; erst nach Feldbeleg einen fachlichen Typ vergeben. |
 
 ### Konkrete Einstiegspunkte
@@ -42,21 +42,17 @@ Die C#-Referenz trennt buildbezogene Dateien in `Bundled/36731/` von abgeleitete
 - Wwise-Bankliste (lokal: `ref-projects/skysaga-csharp/Bundled/36731/WWiseCatalogue.json#L1-L10`) und Soundkatalog (lokal: `ref-projects/skysaga-csharp/Bundled/36731/WWiseCatalogue.json#L70-L81`) sind schon getrennt auswertbar. Der AudioExtractor (lokal: `ref-projects/skysaga-csharp/Tools/AudioExtractor/Program.cs#L110-L164`) ist eine Referenz für lose, ungeschützte BNK-Dateien und schreibt WEM-Dateien. Er ist kein BPC-Parser und kein Audiodecoder. In den geprüften Referenzen wurde kein entsprechender BNK-/WEM-Payload gefunden.
 - Der lokale Wiki-Checkout enthält keine eigene Lizenzdatei im Wurzelverzeichnis. Verlinken statt Passagen übernehmen.
 
-## Rust-Plan
+## Aktueller Stand der Rust-App
 
-1. **Quellen erfassen.** Ein CLI erhält Original- und optionale Referenzpfade getrennt. Es inventarisiert Dateien, erkennt Build 36731 und erfasst die BPCs zunächst als Container ohne gelesene Einträge. Keine stillschweigende Vermischung mehrerer Builds.
-2. **Katalog aufbauen.** Pro Asset: Build, Quelltyp, Datei, stabiler Schlüssel, Typ, Leserstatus und Verweise. Status getrennt erfassen: inventarisiert, Metadaten gelesen, Vorschau möglich, unbekannt oder Lesefehler. Nicht auflösbare und mehrdeutige Verweise anzeigen. Für den ersten Schnitt reicht ein Speicherindex; SQLite erst bei Bedarf testen.
-3. **Ersten durchgehenden Ausschnitt liefern.** Quest, beteiligte NPCs und Belohnungs-Items aus lesbaren Daten verknüpfen, soweit belegt. Suche und Detailansicht zeigen die Quelle und auf Wunsch den rohen Datensatz. Wenn die Kette lückenhaft bleibt, fehlt der Join sichtbar statt erfunden zu werden.
-4. **Live-Modus und Desktopansicht.** Die Oberfläche nutzt egui und eframe, der 3D-Viewer OpenGL. Der Katalog kann manuell neu geladen werden. Automatische Aktualisierung bei Dateiänderungen bleibt offen.
-5. **Medienpfade ergänzen.** Zuerst mit synthetischen PNG-, glTF- und WAV-Dateien testen. Danach nachweislich zugängliche Spielmedien je Format anbinden. Vorschauen begrenzen, bedarfsgerecht nachladen und lokale Caches außerhalb der Originaldaten ablegen.
+Die Inventur des Builds 36731 liefert aus den 16 BPCs und den übrigen lokalen Installationsdateien 26.955 Einträge. Darunter sind 2.003 Ressourcen, 8.621 benannte Entitätsknoten, 2.383 Modelle und 1.342 abgeleitete Questtextpaare. Die Herkunft eines Eintrags lässt sich über den Archivpfad und den Verweis in der Quellenansicht verfolgen.
 
-Abnahme des ersten Ausschnitts: Der Katalog findet die 16 Container und kennzeichnet sie ohne Decoder; er zeigt mindestens eine belegte Quest-Verweiskette aus den Referenzdaten. Ein synthetischer Test deckt Aktualisierung, fehlende Referenzen und fehlerhafte Eingaben ab. Weder Client noch Server müssen dafür laufen, und an den Eingaben wird nichts geändert.
+Der gemeinsame [Lader](../src/bpc_assets.rs) hält die Archivverzeichnisse über den Katalog verfügbar. Für jede Vorschau werden die benötigten Dateien beim ersten Zugriff geöffnet. Nach dem Ladevorgang schließen die Dateien wieder. Ein Wechsel der Quelle verwirft veraltete Aufträge.
 
 ## Werkzeuge und REA
 
 - Python 3.14.10, `file` 5.48, `ffprobe` 9.0.2 und Git sind vorhanden. Rust und Cargo 1.100.1 sind unter `~/.cargo/bin` vorhanden, aber nicht im PATH der verwendeten Shell. Für die Analyse war keine zusätzliche Installation nötig.
 - Der Modellkatalog und der Viewer benötigen nur die Rust-Anwendung und die lokalen Daten. Für die aktuellen Befunde wurden die Archive direkt gelesen.
-- Vor einem weiteren Tool-Setup erst die konkrete Formatfrage, zulässige Datenquelle, benötigte Version und Lizenz festhalten. Inventur, Tabellenanalyse und Vorschau mit Testdateien brauchen keinen Debugger und keinen gestarteten Spielclient.
+- Inventur, Tabellenanalyse und Vorschau benötigen keinen laufenden Spielclient.
 
 ## Offene Entscheidungen
 

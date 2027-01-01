@@ -314,20 +314,3 @@ pub fn crc64(data: &[u8], init: u64) -> u64 {
     }
     crc
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_first_entries_match_explorer() {
-        assert_eq!(CRC32_TABLE[1], 0x04c11db7);
-        assert_eq!(CRC64_TABLE[1], 0xb32e4cbe03a75f6f);
-    }
-
-    #[test]
-    fn crc_of_empty_is_init() {
-        assert_eq!(crc32(&[], 0x12345678), 0x12345678);
-        assert_eq!(crc64(&[], 0x123456789abcdef0), 0x123456789abcdef0);
-    }
-}

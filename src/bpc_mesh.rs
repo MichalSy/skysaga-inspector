@@ -344,27 +344,47 @@ pub fn parse_actor(payload: &[u8]) -> Option<Vec<ActorMesh>> {
     (seen.len() == count && !meshes.is_empty()).then_some(meshes)
 }
 
+/// Dieselben Grenzen für die Inventur, die Punktwolke und die vollständige Geometrie.
+#[derive(Clone, Copy)]
+pub(crate) struct VertexHeader {
+    pub count: u32,
+    pub format_hash: u64,
+    pub packed: bool,
+    stride: u32,
+    offset: usize,
+    end: usize,
+}
+
+impl VertexHeader {
+    pub(crate) fn parse(head: &[u8], size: usize) -> Option<Self> {
+        let count = u32::try_from(read_i32(head, 52)?).ok()?;
+        let offset = usize::try_from(read_i32(head, 56)?).ok()?;
+        let stride = u32::try_from(read_i32(head, 112)?).ok()?;
+        let format_hash = read_u64(head, 128)?;
+        if offset < 136 || !(3..=1_000_000).contains(&count) || stride < 6 {
+            return None;
+        }
+        let end = offset.checked_add((count as usize).checked_mul(stride as usize)?)?;
+        let packed = end == size && usize::try_from(read_i32(head, 20)?).ok() == Some(size);
+        (end <= size).then_some(Self {
+            count,
+            format_hash,
+            stride,
+            offset,
+            end,
+            packed,
+        })
+    }
+}
+
 /// Liest einen Vertex-Buffer (BPC-Typ 29).
 pub fn parse_vertex_buffer(payload: &[u8]) -> Option<VertexBuffer> {
-    if payload.len() <= 136 {
-        return None;
-    }
-    let count = u32::try_from(read_i32(payload, 52)?).ok()?;
-    let offset = offset_at(payload, 56)?;
-    let stride = u32::try_from(read_i32(payload, 112)?).ok()?;
-    let format_hash = read_u64(payload, 128)?;
-    if offset < 136 || !(3..=1_000_000).contains(&count) || stride < 6 {
-        return None;
-    }
-    let end = offset.checked_add((count as usize).checked_mul(stride as usize)?)?;
-    if end > payload.len() {
-        return None;
-    }
+    let v = VertexHeader::parse(payload, payload.len())?;
     Some(VertexBuffer {
-        count,
-        stride,
-        data: payload[offset..end].to_vec(),
-        format_hash,
+        count: v.count,
+        stride: v.stride,
+        data: payload[v.offset..v.end].to_vec(),
+        format_hash: v.format_hash,
     })
 }
 
@@ -584,20 +604,14 @@ fn point_tangents(buffer: &VertexBuffer, format: &[FormatEntry]) -> Option<Vec<[
         .collect()
 }
 
-use crate::{bpc, bpc_texture};
+use crate::bpc_appearance::{Slots, Textures, Use};
+use crate::{
+    bpc_assets::{Loader, Resource},
+    bpc_texture,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::{Component, Path},
-};
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Resource {
-    pub path: String,
-    pub row: usize,
-    pub resource_id: String,
-}
+use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NormalSource {
@@ -630,8 +644,21 @@ pub struct Mount {
     pub transform: Transform,
 }
 
-pub struct FeatureSource {
-    pub model: Value,
+impl Mount {
+    pub fn joint(name: &str) -> Self {
+        Self {
+            joint: name.into(),
+            transform: crate::bpc_tracks::IDENTITY,
+        }
+    }
+
+    pub fn socket(model: &Value, slot: &str) -> Option<Self> {
+        Self::deserialize(model.get("sockets")?.get(slot)?).ok()
+    }
+}
+
+pub struct FeatureSource<'a> {
+    pub model: &'a Value,
     pub mount: Option<Mount>,
     /// Explizite Platzierung der ganzen Entität, auch bei eigenem Skelett.
     pub direct_mount: bool,
@@ -639,6 +666,7 @@ pub struct FeatureSource {
 
 #[derive(Deserialize)]
 struct MaterialSource {
+    material_mask: Option<Resource>,
     start: usize,
     count: usize,
     texture: Option<Resource>,
@@ -666,8 +694,8 @@ fn face(value: &Value, mut texture: impl FnMut(&Resource) -> Option<usize>) -> O
     let eye = match value["kind"].as_str()? {
         "mouth" => None,
         "eye" => (|| {
-            let mask = serde_json::from_value(value["mask"].clone()).ok()?;
-            let iris = serde_json::from_value(value["iris"].clone()).ok()?;
+            let mask = Resource::deserialize(&value["mask"]).ok()?;
+            let iris = Resource::deserialize(&value["iris"]).ok()?;
             Some([texture(&mask)?, texture(&iris)?])
         })(),
         _ => return None,
@@ -681,7 +709,7 @@ fn face(value: &Value, mut texture: impl FnMut(&Resource) -> Option<usize>) -> O
         ],
         threshold: threshold as f32,
         environment: eye.and_then(|_| {
-            let resource = serde_json::from_value(value["environment"].clone()).ok()?;
+            let resource = Resource::deserialize(&value["environment"]).ok()?;
             texture(&resource)
         }),
         eye,
@@ -707,7 +735,7 @@ fn materials(value: &Value, indices: usize) -> Option<Vec<MaterialSource>> {
     let mut result = Vec::with_capacity(list.len());
     let mut next = 0;
     for raw in list {
-        let surface: MaterialSource = serde_json::from_value(raw.clone()).ok()?;
+        let surface: MaterialSource = MaterialSource::deserialize(raw).ok()?;
         if surface.start != next || surface.count == 0 || !surface.count.is_multiple_of(3) {
             return None;
         }
@@ -737,13 +765,8 @@ pub struct Model {
     pub expected_parts: usize,
 }
 
-type Pack = bpc::Archive<std::io::BufReader<std::fs::File>>;
-
-/// BPC-Indizes nur für die gewählte Vorschau offen halten. Auch nach einem
-/// Dateiaustausch muss die Zeile zur erwarteten Klasse und Original-ID passen.
-struct Reader {
-    root: std::path::PathBuf,
-    packs: HashMap<String, Pack>,
+struct Reader<'a> {
+    loader: &'a Loader,
     remaining: usize,
 }
 
@@ -753,75 +776,11 @@ struct MapSource {
     specular: Resource,
 }
 
-struct TextureSet {
-    loaded: HashMap<u64, (usize, u8)>,
-    remaining: usize,
-    images: Vec<bpc_texture::Texture>,
-}
-
-impl TextureSet {
-    fn get(&mut self, reader: &mut Reader, r: &Resource, normal: bool) -> Option<usize> {
-        let hash = u64::from_str_radix(&r.resource_id, 16).ok()?;
-        if let Some(&(i, format)) = self.loaded.get(&hash) {
-            return (!normal || format == 23).then_some(i);
-        }
-        let payload = reader.read(r, 0)?;
-        let meta = bpc_texture::metadata(&payload).ok()?;
-        if !payload.starts_with(&hash.to_le_bytes())
-            || !meta.supports_preview()
-            || (normal && meta.format != 23)
-        {
-            return None;
-        }
-        let remaining = self
-            .remaining
-            .checked_sub(meta.width as usize * meta.height as usize * 4)?;
-        let texture = bpc_texture::decode(&payload).ok()?;
-        self.remaining = remaining;
-        let i = self.images.len();
-        self.images.push(texture);
-        self.loaded.insert(hash, (i, meta.format));
-        Some(i)
-    }
-
-    fn maps(&mut self, reader: &mut Reader, source: &MapSource) -> Option<[usize; 2]> {
-        Some([
-            self.get(reader, &source.normal, true)?,
-            self.get(reader, &source.specular, false)?,
-        ])
-    }
-}
-impl Reader {
-    fn read(&mut self, r: &Resource, kind: u8) -> Option<Vec<u8>> {
-        let hash = u64::from_str_radix(&r.resource_id, 16).ok()?;
-        if !self.packs.contains_key(&r.path) {
-            let path = Path::new(&r.path);
-            if self.packs.len() >= 64
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-            {
-                return None;
-            }
-            let file = self.root.join(path);
-            if !file.canonicalize().ok()?.starts_with(&self.root) {
-                return None;
-            }
-            self.packs
-                .insert(r.path.clone(), bpc::Archive::open(&file).ok()?);
-        }
-        let pack = self.packs.get_mut(&r.path)?;
-        let entry = pack.entries.get(r.row)?;
-        if entry.kind() != kind || entry.resource_id != hash {
-            return None;
-        }
-        let size = if entry.compressed() {
-            entry.unpacked_size
-        } else {
-            entry.size
-        };
-        self.remaining = self.remaining.checked_sub(size as usize)?;
-        pack.read_payload(r.row).ok()
+impl Reader<'_> {
+    fn read(&mut self, r: &Resource, kind: u8) -> Option<std::sync::Arc<[u8]>> {
+        let bytes = self.loader.read(r, kind, self.remaining).ok()?;
+        self.remaining -= bytes.len();
+        Some(bytes)
     }
 
     fn vertices(
@@ -830,7 +789,7 @@ impl Reader {
         format: &Resource,
     ) -> Option<(VertexBuffer, Vec<FormatEntry>)> {
         let buffer = parse_vertex_buffer(&self.read(vertex, 29)?)?;
-        if buffer.format_hash != u64::from_str_radix(&format.resource_id, 16).ok()? {
+        if buffer.format_hash != format.resource_id {
             return None;
         }
         Some((buffer, parse_vertex_format(&self.read(format, 23)?)?))
@@ -866,22 +825,6 @@ impl Reader {
     }
 }
 
-/// Die Materialmaske nur bei Auswahl einer Materialbelegung laden.
-pub fn load_material_mask(original: &Path, part: &Value) -> Option<bpc_texture::Texture> {
-    let source = serde_json::from_value::<Resource>(part.get("material_mask")?.clone()).ok()?;
-    let mut reader = Reader {
-        root: original.canonicalize().ok()?,
-        packs: HashMap::new(),
-        remaining: 8 * 1024 * 1024,
-    };
-    let bytes = reader.read(&source, 0)?;
-    let id = u64::from_str_radix(&source.resource_id, 16).ok()?;
-    if bytes.get(..8)? != id.to_le_bytes() {
-        return None;
-    }
-    bpc_texture::decode(&bytes).ok()
-}
-
 /// Liest die höchste Detailstufe bei Auswahl. Eine fehlende Farbtextur
 /// verhindert weder das Laden der Geometrie noch das der anderen Teile.
 pub fn load_model(original: &Path, data: &Value) -> Option<Model> {
@@ -904,523 +847,271 @@ pub fn load_assembly(
     sets: &[(usize, Value)],
     features: &[FeatureSource],
 ) -> Option<(Model, Vec<Option<MeshRange>>)> {
-    let parts = data.get("parts")?.as_array()?;
-    if parts.is_empty() || parts.len() > 256 {
-        return None;
+    Loader::new(original).ok()?.assembly(data, sets, features)
+}
+
+impl Loader {
+    pub fn assembly(
+        &self,
+        data: &Value,
+        sets: &[(usize, Value)],
+        features: &[FeatureSource],
+    ) -> Option<(Model, Vec<Option<MeshRange>>)> {
+        self.assembly_with_slots(data, sets, features, &[])
     }
-    let mut reader = Reader {
-        root: original.canonicalize().ok()?,
-        packs: HashMap::new(),
-        remaining: 96 * 1024 * 1024,
-    };
-    let motion = (!sets.is_empty() || !features.is_empty())
-        .then(|| {
-            let actor: Resource = serde_json::from_value(data.get("actor")?.clone()).ok()?;
-            let mut motion = crate::bpc_motion::Motion::new(reader.read(&actor, 1)?);
-            for (index, value) in sets.iter().take(16) {
-                let Ok(source) = serde_json::from_value::<Resource>(value.clone()) else {
-                    continue;
-                };
-                if source.path == actor.path
-                    && source.row == actor.row
-                    && source.resource_id == actor.resource_id
-                {
-                    motion.add_self(*index);
-                } else if let Some(payload) = reader.read(&source, 1) {
-                    motion.add_external(*index, payload);
-                }
-            }
-            Some(motion)
-        })
-        .flatten();
-    // Eigenes Budget für die Geometrie.
-    reader.remaining = 96 * 1024 * 1024;
-    let mut model = Model {
-        motion,
-        parts: Vec::new(),
-        textures: Vec::new(),
-        expected_parts: data
-            .get("part_count")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(parts.len()),
-    };
-    let mut textures = TextureSet {
-        loaded: HashMap::new(),
-        remaining: 96 * 1024 * 1024,
-        images: Vec::new(),
-    };
-    let mut details = Vec::new();
-    let parent = (parts.len() == 1)
-        .then(|| serde_json::from_value::<PartSource>(parts[0].clone()).ok())
-        .flatten();
-    let mut add_part = |value: &Value, feature: Option<&FeatureSource>| -> Option<usize> {
-        if model.parts.len() >= 256 {
+
+    /// Die optionale Auswahl folgt dem Hauptmodell und danach den angeforderten
+    /// Bauteilen. Die Zuordnung bleibt auch beim Ausfall eines Teils stabil.
+    pub fn assembly_with_slots(
+        &self,
+        data: &Value,
+        sets: &[(usize, Value)],
+        features: &[FeatureSource],
+        selections: &[Slots],
+    ) -> Option<(Model, Vec<Option<MeshRange>>)> {
+        let mut textures = Textures::default();
+        let (mut model, ranges) = self.assemble(data, sets, features, selections, &mut textures)?;
+        model.textures = textures.images;
+        Some((model, ranges))
+    }
+
+    /// Statische Modelle der gleichen Szene schreiben ihre Oberflächen
+    /// direkt mit den Texturindizes der Szene.
+    pub fn static_parts(
+        &self,
+        data: &Value,
+        slots: &Slots,
+        textures: &mut Textures,
+    ) -> Option<Vec<ModelPart>> {
+        let (model, _) = self.assemble(data, &[], &[], std::slice::from_ref(slots), textures)?;
+        Some(model.parts)
+    }
+
+    fn assemble(
+        &self,
+        data: &Value,
+        sets: &[(usize, Value)],
+        features: &[FeatureSource],
+        selections: &[Slots],
+        textures: &mut Textures,
+    ) -> Option<(Model, Vec<Option<MeshRange>>)> {
+        let select = |at: usize, model: &Value| {
+            selections
+                .get(at)
+                .cloned()
+                .or_else(|| Slots::deserialize(model.get("material_slots")?).ok())
+                .unwrap_or_default()
+        };
+        self.cancel.check().ok()?;
+        let parts = data.get("parts")?.as_array()?;
+        if parts.is_empty() || parts.len() > 256 {
             return None;
         }
-        let part = serde_json::from_value::<PartSource>(value.clone()).ok()?;
-        let (mut mesh, buffer, format) = reader.geometry(&part)?;
-        if let Some(feature) = feature {
-            if part.index.is_none() || buffer.count > 65_535 || mesh.indices.len() > 1_000_000 {
+        let mut reader = Reader {
+            loader: self,
+            remaining: 96 * 1024 * 1024,
+        };
+        let motion = (!sets.is_empty() || !features.is_empty())
+            .then(|| {
+                let actor = Resource::deserialize(data.get("actor")?).ok()?;
+                let mut motion = crate::bpc_motion::Motion::new(reader.read(&actor, 1)?);
+                for (index, value) in sets.iter().take(16) {
+                    let Ok(source) = Resource::deserialize(value) else {
+                        continue;
+                    };
+                    if source == actor {
+                        motion.add_self(*index);
+                    } else if let Some(payload) = reader.read(&source, 1) {
+                        motion.add_external(*index, payload);
+                    }
+                }
+                Some(motion)
+            })
+            .flatten();
+        // Eigenes Budget für die Geometrie.
+        reader.remaining = 96 * 1024 * 1024;
+        let mut model = Model {
+            motion,
+            parts: Vec::new(),
+            textures: Vec::new(),
+            expected_parts: data
+                .get("part_count")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(parts.len()),
+        };
+        let mut details = Vec::new();
+        let parent = (parts.len() == 1)
+            .then(|| PartSource::deserialize(&parts[0]).ok())
+            .flatten();
+        let mut add_part = |value: &Value,
+                            feature: Option<&FeatureSource>,
+                            slots: &Slots|
+         -> Option<usize> {
+            if model.parts.len() >= 256 || self.cancel.check().is_err() {
                 return None;
             }
-            let actor: Resource =
-                serde_json::from_value(feature.model.get("actor")?.clone()).ok()?;
-            let payload = reader.read(&actor, 1)?;
-            let motion = model.motion.as_mut()?;
-            if part.node.is_some() {
-                transform_mesh(&mut mesh, part.transform)?;
-            }
-            if feature.direct_mount {
-                let mount = feature.mount.as_ref()?;
-                let named_root = parent.as_ref().is_some_and(|p| p.node.is_some())
-                    && data["actor"]["resource_id"]
-                        .as_str()
-                        .and_then(|id| u64::from_str_radix(id, 16).ok())
-                        == Some(crate::bpc_crc::crc64(
-                            mount.joint.to_ascii_lowercase().as_bytes(),
-                            0,
-                        ));
-                if !mount.joint.is_empty() && !named_root {
-                    // Auch eigenständig gewichtete Rucksäcke hängen als Ganzes am Gelenk.
-                    motion.add_feature(&payload, Some(mount), &mut mesh, &buffer, &format)?;
-                } else if part.node.is_none()
-                    && parent.as_ref().is_some_and(|p| p.node.is_none())
-                    && mount.transform == crate::bpc_tracks::IDENTITY
-                {
-                    motion.add_feature(&payload, None, &mut mesh, &buffer, &format)?;
+            let part = PartSource::deserialize(value).ok()?;
+            let (mut mesh, buffer, format) = reader.geometry(&part)?;
+            if let Some(feature) = feature {
+                if part.index.is_none() || buffer.count > 65_535 || mesh.indices.len() > 1_000_000 {
+                    return None;
+                }
+                let actor: Resource = Resource::deserialize(feature.model.get("actor")?).ok()?;
+                let payload = reader.read(&actor, 1)?;
+                let motion = model.motion.as_mut()?;
+                if part.node.is_some() {
+                    transform_mesh(&mut mesh, part.transform)?;
+                }
+                if feature.direct_mount {
+                    let mount = feature.mount.as_ref()?;
+                    let named_root = parent.as_ref().is_some_and(|p| p.node.is_some())
+                        && crate::bpc_assets::actor_id(data)
+                            == Some(crate::bpc_assets::id(&mount.joint));
+                    if !mount.joint.is_empty() && !named_root {
+                        // Auch eigenständig gewichtete Rucksäcke hängen als Ganzes am Gelenk.
+                        motion.add_feature(&payload, Some(mount), &mut mesh, &buffer, &format)?;
+                    } else if part.node.is_none()
+                        && parent.as_ref().is_some_and(|p| p.node.is_none())
+                        && mount.transform == crate::bpc_tracks::IDENTITY
+                    {
+                        motion.add_feature(&payload, None, &mut mesh, &buffer, &format)?;
+                    } else {
+                        motion.add_component(
+                            &mut mesh,
+                            mount.transform,
+                            parent.as_ref().map(|p| p.transform),
+                        )?;
+                    }
                 } else {
-                    motion.add_component(
-                        &mut mesh,
-                        mount.transform,
-                        parent.as_ref().map(|p| p.transform),
-                    )?;
+                    let mount = if part.node.is_some() {
+                        Some(feature.mount.as_ref()?)
+                    } else {
+                        None
+                    };
+                    motion.add_feature(&payload, mount, &mut mesh, &buffer, &format)?;
                 }
             } else {
-                let mount = if part.node.is_some() {
-                    Some(feature.mount.as_ref()?)
+                let rest = model
+                    .motion
+                    .as_ref()
+                    .map(|_| crate::bpc_motion::pose_mesh(&mesh));
+                transform_mesh(&mut mesh, part.transform)?;
+                if let (Some(motion), Some(rest)) = (model.motion.as_mut(), rest) {
+                    motion.add_part(part.node, rest, &buffer, &format, &mesh.indices);
+                }
+            }
+            let split = materials(value, mesh.indices.len());
+            let multiple = split.is_some();
+            let list = split.unwrap_or_else(|| {
+                vec![MaterialSource {
+                    material_mask: part.material_mask,
+                    texture: part.texture,
+                    start: 0,
+                    count: mesh.indices.len(),
+                    cutout: part.cutout,
+                    face: Value::Null,
+                }]
+            });
+            let mut surfaces = Vec::with_capacity(list.len());
+            for (i, m) in list.into_iter().enumerate() {
+                let paint = if !mesh.uvs.is_empty() && m.texture.is_some() {
+                    textures.paint(self, m.material_mask.as_ref(), slots)
                 } else {
                     None
                 };
-                motion.add_feature(&payload, mount, &mut mesh, &buffer, &format)?;
-            }
-        } else {
-            let rest = model
-                .motion
-                .as_ref()
-                .map(|_| crate::bpc_motion::pose_mesh(&mesh));
-            transform_mesh(&mut mesh, part.transform)?;
-            if let (Some(motion), Some(rest)) = (model.motion.as_mut(), rest) {
-                motion.add_part(part.node, rest, &buffer, &format, &mesh.indices);
-            }
-        }
-        let mut load_texture = |r: &Resource| {
-            if mesh.uvs.is_empty() {
-                return None;
-            }
-            textures.get(&mut reader, r, false)
-        };
-        let texture = part.texture.as_ref().and_then(&mut load_texture);
-        let surfaces: Vec<Surface> = if let Some(list) = materials(value, mesh.indices.len()) {
-            list.into_iter()
-                .map(|m| Surface {
-                    face: face(&m.face, &mut load_texture),
+                let texture = m
+                    .texture
+                    .as_ref()
+                    .filter(|_| !mesh.uvs.is_empty())
+                    .and_then(|r| {
+                        textures.get(self, r, paint.map_or(Use::Original, Use::Colour), false)
+                    });
+                let face = face(&m.face, |r| textures.get(self, r, Use::Original, false));
+                if !mesh.normals.is_empty()
+                    && part.index.is_some()
+                    && texture.is_some()
+                    && face.is_none()
+                {
+                    let material = if multiple {
+                        &value["materials"][i]
+                    } else {
+                        value
+                    };
+                    if let Some(data) = material.get("surface_maps")
+                        && let Ok(source) = MapSource::deserialize(data)
+                    {
+                        details.push((model.parts.len(), i, source, paint));
+                    }
+                }
+                surfaces.push(Surface {
+                    face,
                     maps: None,
                     start: m.start,
                     count: m.count,
-                    texture: m.texture.as_ref().and_then(&mut load_texture),
+                    texture,
                     cutout: m.cutout,
-                })
-                .collect()
-        } else {
-            vec![Surface {
-                face: None,
-                maps: None,
-                start: 0,
-                count: mesh.indices.len(),
+                });
+            }
+            let texture = surfaces.iter().find_map(|s| s.texture);
+            model.parts.push(ModelPart {
+                mesh,
+                surfaces,
                 texture,
-                cutout: part.cutout,
-            }]
-        };
-        if !mesh.normals.is_empty() && part.index.is_some() {
-            for (i, s) in surfaces.iter().enumerate() {
-                let material = if surfaces.len() == 1 {
-                    value
-                } else {
-                    &value["materials"][i]
-                };
-                if s.texture.is_some()
-                    && s.face.is_none()
-                    && let Some(data) = material.get("surface_maps")
-                    && let Ok(source) = serde_json::from_value::<MapSource>(data.clone())
+                points: part.index.is_none(),
+                point_tangents: if part.index.is_none()
+                    && part.transform == IDENTITY
+                    && feature.is_none()
                 {
-                    details.push((model.parts.len(), i, source));
+                    point_tangents(&buffer, &format)
+                } else {
+                    None
+                },
+                cutout: part.cutout,
+            });
+            Some(model.parts.len() - 1)
+        };
+        let mut loaded = 0;
+        let slots = select(0, data);
+        for value in parts {
+            if add_part(value, None, &slots).is_some() {
+                loaded += 1;
+            }
+        }
+        if loaded == 0 {
+            return None;
+        }
+        let indices = features
+            .iter()
+            .take(256)
+            .enumerate()
+            .map(|(i, feature)| {
+                let slots = select(i + 1, feature.model);
+                let parts = feature.model.get("parts")?.as_array()?;
+                if parts.len() > 256 {
+                    return None;
                 }
-            }
-        }
-        model.parts.push(ModelPart {
-            mesh,
-            surfaces,
-            texture,
-            points: part.index.is_none(),
-            point_tangents: if part.index.is_none()
-                && part.transform == IDENTITY
-                && feature.is_none()
+                let mut meshes = parts
+                    .iter()
+                    .filter_map(|part| add_part(part, Some(feature), &slots));
+                let first = meshes.next()?;
+                Some(first..meshes.last().unwrap_or(first) + 1)
+            })
+            .collect();
+        // Das gemeinsame Budget zuerst für alle Teile und ihre Farbtexturen nutzen.
+        for (part, surface, source, paint) in details {
+            if let Some(normal) = textures.get(self, &source.normal, Use::Original, true)
+                && let Some(specular) = textures.get(
+                    self,
+                    &source.specular,
+                    paint.map_or(Use::Original, Use::Specular),
+                    false,
+                )
             {
-                point_tangents(&buffer, &format)
-            } else {
-                None
-            },
-            cutout: part.cutout,
-        });
-        Some(model.parts.len() - 1)
-    };
-    let mut loaded = 0;
-    for value in parts {
-        if add_part(value, None).is_some() {
-            loaded += 1;
-        }
-    }
-    if loaded == 0 {
-        return None;
-    }
-    let indices = features
-        .iter()
-        .take(256)
-        .map(|feature| {
-            let parts = feature.model.get("parts")?.as_array()?;
-            if parts.len() > 256 {
-                return None;
-            }
-            let mut meshes = parts
-                .iter()
-                .filter_map(|part| add_part(part, Some(feature)));
-            let first = meshes.next()?;
-            Some(first..meshes.last().unwrap_or(first) + 1)
-        })
-        .collect();
-    // Das gemeinsame Budget zuerst für alle Teile und ihre Farbtexturen nutzen.
-    for (part, surface, source) in details {
-        model.parts[part].surfaces[surface].maps = textures.maps(&mut reader, &source);
-    }
-    model.textures = textures.images;
-    Some((model, indices))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn face_uv_tracks_the_material_cell_and_eye_textures() {
-        let mut data = serde_json::json!({"kind":"eye","grid":4,"index":6,"threshold":0.3,
-            "mask":{"row":2,"resource_id":"ba","path":"test.bpc"},
-            "iris":{"row":7,"resource_id":"ff","path":"test.bpc"}});
-        let read = |r: &Resource| Some(r.row);
-        let f = face(&data, read).unwrap();
-        assert_eq!(f.cell, [0.5, 0.25, 0.25]);
-        assert_eq!(f.eye, Some([2, 7]));
-        data["kind"] = serde_json::json!("mouth");
-        assert_eq!(face(&data, read).unwrap().eye, None);
-        data["index"] = serde_json::json!(16);
-        assert!(face(&data, read).is_none());
-        data["grid"] = serde_json::json!(0);
-        assert!(face(&data, read).is_none());
-    }
-
-    #[test]
-    fn material_ranges_partition_whole_triangles() {
-        let mut source = serde_json::json!({"materials":[
-            {"start":0, "count":6, "cutout":true, "texture":{"resource_id":"ab","row":1,"path":"test.bpc"}},
-            {"start":6, "count":3, "cutout":false}
-        ]});
-        let sections = materials(&source, 9).unwrap();
-        assert_eq!(sections[0].texture.as_ref().unwrap().row, 1);
-        assert!(sections[0].cutout && !sections[1].cutout);
-        assert!(materials(&source, 12).is_none());
-        for (start, count) in [
-            (0, 3),
-            (3, 6),
-            (9, 3),
-            (6, 2),
-            (6, 0),
-            (6, 6),
-            (6, usize::MAX),
-        ] {
-            source["materials"][1] =
-                serde_json::json!({"start":start,"count":count,"cutout":false});
-            assert!(materials(&source, 9).is_none());
-        }
-    }
-
-    #[test]
-    fn distinguishes_independent_rig_markers_from_a_surface() {
-        let mut mesh = MeshData {
-            positions: vec![[0., 0., 0.], [1e-6, 0., 0.], [0., 1e-6, 0.], [0., 0., 2.]],
-            indices: vec![0, 1, 2, 3, 3, 3],
-            normals: vec![],
-            uvs: vec![],
-        };
-        assert!(!mesh.has_surface());
-        mesh.indices.truncate(3);
-        assert!(mesh.has_surface());
-        mesh.indices[2] = 9;
-        assert!(!mesh.has_surface());
-    }
-
-    fn format_payload() -> Vec<u8> {
-        let mut p = vec![0u8; 100];
-        p[33] = 3;
-        let entries = [
-            (0u8, TYPE_FLOAT, USAGE_POSITION, 3u8),
-            (12, TYPE_FLOAT, USAGE_NORMAL, 3),
-            (24, TYPE_FLOAT, USAGE_TEXCOORD0, 2),
-        ];
-        for (i, (offset, kind, usage, dimension)) in entries.into_iter().enumerate() {
-            let base = 40 + i * 20;
-            p[base] = 0;
-            p[base + 1] = offset;
-            p[base + 2] = dimension;
-            p[base + 8..base + 12].copy_from_slice(&(kind as u32).to_le_bytes());
-            p[base + 12..base + 16].copy_from_slice(&usage.to_le_bytes());
-        }
-        p
-    }
-
-    #[test]
-    fn parse_vertex_format_reads_entries() {
-        let entries = parse_vertex_format(&format_payload()).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].usage, USAGE_POSITION);
-        assert_eq!(entries[2].dimension, 2);
-    }
-
-    #[test]
-    fn tangents_require_a_single_complete_attribute_in_the_first_stream() {
-        let mut buffer = VertexBuffer {
-            count: 1,
-            stride: 10,
-            format_hash: 0,
-            data: [0u16, 0x3c00, 0, 0, 0xbc00]
-                .into_iter()
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-        };
-        let t = FormatEntry {
-            stream: 0,
-            offset: 2,
-            dimension: 4,
-            kind: TYPE_HALF,
-            usage: USAGE_TANGENT,
-        };
-        assert_eq!(point_tangents(&buffer, &[t]), Some(vec![[1., 0., 0., -1.]]));
-        assert!(point_tangents(&buffer, &[t, t]).is_none());
-        assert!(point_tangents(&buffer, &[FormatEntry { stream: 1, ..t }]).is_none());
-        assert!(point_tangents(&buffer, &[FormatEntry { offset: 4, ..t }]).is_none());
-        buffer.data[9] = 0;
-        assert!(point_tangents(&buffer, &[t]).is_none());
-        buffer.data.pop();
-        assert!(point_tangents(&buffer, &[t]).is_none());
-    }
-
-    #[test]
-    fn half_float_decodes() {
-        assert_eq!(half_to_f32(0x3c00), 1.0);
-        assert_eq!(half_to_f32(0xc000), -2.0);
-        assert_eq!(half_to_f32(0x0000), 0.0);
-    }
-
-    fn put(p: &mut [u8], at: usize, value: u32) {
-        p[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn actor() -> Vec<u8> {
-        let mut p = vec![0u8; 1728];
-        p[17] = 1;
-        p[136..140].copy_from_slice(&[4, 0, 2, 2]);
-        put(&mut p, 24, 240);
-        put(&mut p, 240, 280);
-        put(&mut p, 288, 400);
-        put(&mut p, 320, 416);
-        put(&mut p, 328, 0x3333);
-        put(&mut p, 340, 12);
-        put(&mut p, 400, 0x1111);
-        put(&mut p, 424, 0x2222);
-        put(&mut p, 432, 0x4444);
-        p
-    }
-
-    #[test]
-    fn only_loads_the_main_pass_at_lod_zero() {
-        let mut p = actor();
-        let meshes = parse_actor(&p).unwrap();
-        assert_eq!(meshes.len(), 1);
-        assert_eq!(meshes[0].vertex_buffer, 0x1111);
-        assert_eq!(meshes[0].index_buffer, 0x3333);
-        assert_eq!(meshes[0].material_seed, 0x2222);
-        assert_eq!(meshes[0].material_appearance, 0x4444);
-        for at in [24, 240, 288, 320] {
-            let mut broken = p.clone();
-            put(&mut broken, at, u32::MAX);
-            assert!(parse_actor(&broken).is_none());
-        }
-        p[138] = 0;
-        assert!(parse_actor(&p).is_none());
-    }
-
-    #[test]
-    fn normal_pass_uses_the_same_node_and_skips_lower_lods() {
-        let mut p = actor();
-        let main = parse_actor(&p).unwrap()[0];
-        put(&mut p, 248, 280);
-        assert!(lighting_mesh(&p, main).is_none());
-        put(&mut p, 256, 736);
-        put(&mut p, 744, 860);
-        put(&mut p, 860, 0x5555);
-        put(&mut p, 784, 0x6666);
-        let pass = lighting_mesh(&p, main).unwrap();
-        assert_eq!((pass.vertex_buffer, pass.index_buffer), (0x5555, 0x6666));
-        let node = ActorMesh {
-            node: Some(512),
-            ..main
-        };
-        assert!(lighting_mesh(&p, node).is_none());
-        put(&mut p, 512 + 136, 240);
-        assert!(lighting_mesh(&p, node).is_none());
-        put(&mut p, 248, 736);
-        put(&mut p, 256, 0);
-        assert_eq!(lighting_mesh(&p, node), Some(pass));
-        assert!(lighting_mesh(&p[..864], node).is_none());
-        for at in [136, 138, 139, 248, 744, 784] {
-            let mut broken = p.clone();
-            broken[at..at + 4].fill(0);
-            assert!(lighting_mesh(&broken, node).is_none());
-        }
-    }
-
-    #[test]
-    fn normal_pass_must_match_positions_seams_and_indices() {
-        let mut main = MeshData {
-            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-            uvs: vec![[0., 0.], [1., 0.], [0., 1.]],
-            indices: vec![0, 1, 2],
-            ..Default::default()
-        };
-        let pass = MeshData {
-            normals: vec![[0., 0., 1.]; 3],
-            ..main.clone()
-        };
-        for i in 0..4 {
-            let mut wrong = pass.clone();
-            match i {
-                0 => wrong.indices.swap(1, 2),
-                1 => wrong.positions.swap(1, 2),
-                2 => wrong.uvs.swap(0, 1),
-                _ => wrong.normals.clear(),
-            }
-            main.take_matching_normals(wrong);
-            assert!(main.normals.is_empty());
-        }
-        main.take_matching_normals(pass.clone());
-        let mut other = pass.clone();
-        other.normals[1][2] = -1.;
-        main.take_matching_normals(other);
-        assert_eq!(main.normals, pass.normals);
-    }
-
-    #[test]
-    fn follows_child_and_sibling_links_once_and_composes_transforms() {
-        let mut p = actor();
-        put(&mut p, 24, 0);
-        put(&mut p, 32, 512);
-        p[210] = 3;
-        for at in [512, 832, 1152] {
-            put(&mut p, at + 40, 2);
-            put(&mut p, at + 60, 1f32.to_bits());
-            for i in [96, 100, 104] {
-                put(&mut p, at + i, 1f32.to_bits());
-            }
-            put(&mut p, at + 136, 240);
-            put(&mut p, at + 184, 2);
-            put(&mut p, at + 188, 2);
-            if at != 512 {
-                put(&mut p, at + 208, 512);
+                model.parts[part].surfaces[surface].maps = Some([normal, specular]);
             }
         }
-        put(&mut p, 512, 3f32.to_bits());
-        put(&mut p, 512 + 216, 832);
-        put(&mut p, 832 + 4, 2f32.to_bits());
-        put(&mut p, 832 + 224, 1152);
-        put(&mut p, 1152 + 224, 832);
-        let parts = parse_actor(&p).unwrap();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[1].transform[0][3], 3.);
-        assert_eq!(parts[1].transform[1][3], 2.);
-        assert_eq!(parts[2].transform[1][3], 0.);
-        // Die kleine Fläche am Drehpunkt wird nur am Elternknoten ausgelassen.
-        put(&mut p, 340, 6);
-        assert_eq!(parse_actor(&p).unwrap().len(), 2);
-        p[210] = 2;
-        assert!(parse_actor(&p).is_none());
-        p[210] = 3;
-        put(&mut p, 832 + 224, u32::MAX);
-        assert!(parse_actor(&p).is_none());
-    }
-
-    #[test]
-    fn rejects_bad_buffer_bounds_and_truncated_texture_sets() {
-        let mut index = vec![0; 118];
-        put(&mut index, 64, 112);
-        put(&mut index, 104, 3);
-        put(&mut index, 108, 2);
-        index[114] = 1;
-        index[116] = 2;
-        assert_eq!(parse_index_buffer(&index).unwrap(), [0, 1, 2]);
-        assert!(parse_index_buffer(&index[..117]).is_none());
-        put(&mut index, 64, u32::MAX);
-        assert!(parse_index_buffer(&index).is_none());
-        let mut material = vec![0; 148];
-        put(&mut material, 32, 96);
-        put(&mut material, 84, 2);
-        put(&mut material, 96, 7);
-        put(&mut material, 104, 4);
-        put(&mut material, 136, 9);
-        assert_eq!(
-            parse_material_appearance(&material).unwrap().1,
-            [(7, 4), (9, 0)]
-        );
-        assert!(parse_material_appearance(&material[..147]).is_none());
-        put(&mut material, 32, u32::MAX);
-        assert!(parse_material_appearance(&material).is_none());
-    }
-
-    #[test]
-    fn build_mesh_reads_positions_and_triangles() {
-        let format = parse_vertex_format(&format_payload()).unwrap();
-        let mut vb = vec![0u8; 136 + 3 * 32];
-        vb[52..56].copy_from_slice(&3i32.to_le_bytes());
-        vb[56..60].copy_from_slice(&136i32.to_le_bytes());
-        vb[112..116].copy_from_slice(&32i32.to_le_bytes());
-        for v in 0..3 {
-            let base = 136 + v * 32;
-            for axis in 0..3 {
-                let value: f32 = if axis == v { 1.0 } else { 0.0 };
-                vb[base + axis * 4..base + axis * 4 + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        let buffer = parse_vertex_buffer(&vb).unwrap();
-        assert_eq!(buffer.count, 3);
-        let mesh = build_mesh(&buffer, &format, &[0, 1, 2]).unwrap();
-        assert_eq!(mesh.positions[1], [0.0, 1.0, 0.0]);
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
-        assert!(build_mesh(&buffer, &format, &[0, 3, 1, 3, 2, 3]).is_none());
-        let mut rotated = mesh;
-        let transform = [[0., -1., 0., 2.], [1., 0., 0., 3.], [0., 0., 1., 4.]];
-        transform_mesh(&mut rotated, transform).unwrap();
-        assert_eq!(rotated.positions[0], [2., 4., 4.]);
-        put(&mut vb, 136, f32::NAN.to_bits());
-        assert!(build_mesh(&parse_vertex_buffer(&vb).unwrap(), &format, &[0, 1, 2]).is_none());
-        put(&mut vb, 52, u32::MAX);
-        assert!(parse_vertex_buffer(&vb).is_none());
+        self.cancel.check().ok()?;
+        Some((model, indices))
     }
 }

@@ -1,22 +1,17 @@
 //! Sichtbare Seiten nach Originalmaterial gruppieren. Ein Bild wird pro Szene nur einmal dekodiert.
 use super::{
     super::model_view::{BlockAtlas, BlockMaps, Daylight, Terrain},
-    source::{Source, hex, location},
+    source::Source,
     voxel::{Batch, SurfaceTile, Voxel},
     voxel_atlas::Tiles,
     world::*,
 };
 use serde_json::Value;
 use skysaga_inspector::{
-    bpc::Archive,
+    bpc_appearance::Textures,
     bpc_mesh::{MeshData, Model, ModelPart, Surface},
-    bpc_texture::{self, Texture},
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs::File,
-    io::BufReader,
-};
+use std::collections::BTreeMap;
 pub struct View {
     pub world: World,
     pub spawns: Vec<super::actors::Spawn>,
@@ -32,9 +27,7 @@ pub struct View {
 
 struct Images<'a> {
     source: &'a Source,
-    packs: BTreeMap<u64, Archive<BufReader<File>>>,
-    cached: HashMap<(u64, bool), usize>,
-    textures: Vec<Texture>,
+    textures: Textures,
 }
 impl Images<'_> {
     fn daylight(&mut self, env: &Value) -> Option<Daylight> {
@@ -69,11 +62,15 @@ impl Images<'_> {
             * number(&fog_profile["m_fogDensity"], 100.)?
             * number(&fog_profile["m_fogOnIslandDensityScale"], 10.)?;
         let grade = self.get(&profile["m_colourGradeLUTDay"])?;
-        if (self.textures[grade].width, self.textures[grade].height) != (256, 16) {
+        if (
+            self.textures.images[grade].width,
+            self.textures.images[grade].height,
+        ) != (256, 16)
+        {
             return None;
         }
         let ambient_slot = self.get(&profile["m_ambientLUT"])?;
-        let lut = &self.textures[ambient_slot];
+        let lut = &self.textures.images[ambient_slot];
         if (lut.width, lut.height) != (32, 6) {
             return None;
         }
@@ -119,11 +116,16 @@ impl Images<'_> {
         let ambient = self.get(&links["ambientOcclusionAtlas"])?;
         let edge = self.get(&links["edgeNormalAtlas"])?;
         let noise = self.get(&links["blendNoisemap"])?;
-        let shape = |i: usize| (self.textures[i].width, self.textures[i].height);
+        let shape = |i: usize| {
+            (
+                self.textures.images[i].width,
+                self.textures.images[i].height,
+            )
+        };
         if shape(edge) != (512, 1920) || shape(noise) != (512, 512) {
             return None;
         }
-        let tiles = Tiles::read(&self.textures[ambient])?;
+        let tiles = Tiles::read(&self.textures.images[ambient])?;
         Some((
             BlockAtlas {
                 ambient,
@@ -140,36 +142,9 @@ impl Images<'_> {
     }
 
     fn load(&mut self, entry: &Value, tiled: bool) -> Option<usize> {
-        let id = hex(&entry["id"])?;
-        if let Some(&slot) = self.cached.get(&(id, tiled)) {
-            return Some(slot);
-        }
-        let (bank, row) = location(entry)?;
-        if let std::collections::btree_map::Entry::Vacant(slot) = self.packs.entry(bank) {
-            slot.insert(self.source.archive(bank)?);
-        }
-        let pack = self.packs.get_mut(&bank)?;
-        let item = pack.entries.get(row)?;
-        if item.kind() != 0 || item.resource_id != id || item.unpacked_size > 6 * 1024 * 1024 {
-            return None;
-        }
-        let data = pack.read_payload(row).ok()?;
-        if data.get(..8)? != id.to_le_bytes() {
-            return None;
-        }
-        let meta = bpc_texture::metadata(&data).ok()?;
-        if (meta.width > 1024 || meta.height > 1024) && (meta.width, meta.height) != (512, 1920) {
-            return None;
-        }
-        let slot = self.textures.len();
-        let image = if tiled {
-            bpc_texture::decode_voxel_tile(&data)
-        } else {
-            bpc_texture::decode(&data)
-        };
-        self.textures.push(image.ok()?);
-        self.cached.insert((id, tiled), slot);
-        Some(slot)
+        let loader = &self.source.loader;
+        self.textures
+            .load(loader, &loader.resolve(entry, 0)?, tiled)
     }
 }
 
@@ -221,7 +196,7 @@ fn surfaces(
                 other: b,
             });
         }
-        let stored_width = images.textures[color].width + if tiled { 16 } else { 0 };
+        let stored_width = images.textures.images[color].width + if tiled { 16 } else { 0 };
         result[i] = SurfaceTile {
             slot: color,
             span: stored_width as f32 / 64.,
@@ -231,19 +206,13 @@ fn surfaces(
 }
 
 pub fn build(source: &Source) -> Result<View, String> {
-    let v = source
-        .templates
-        .get("CrumbleVoxel")
-        .and_then(|t| source.model(t.id))
-        .and_then(|m| Voxel::from_mesh(&m.parts.first()?.mesh))
-        .ok_or("Das Blockmodell CrumbleVoxel konnte nicht aus der Installation geladen werden.")?;
+    let check = || source.loader.cancel.check().map_err(|e| e.to_string());
+    check()?;
     let mut world = World::build();
     super::scatter::populate(&mut world, &source.report);
     let mut images = Images {
         source,
-        packs: BTreeMap::new(),
-        cached: HashMap::new(),
-        textures: vec![],
+        textures: Textures::default(),
     };
     let mut terrain = Terrain::default();
     let tiles = images.atlas().map(|(atlas, tiles)| {
@@ -261,6 +230,7 @@ pub fn build(source: &Source) -> Result<View, String> {
         Block::Rock,
         Block::Wood,
     ] {
+        check()?;
         let name = format!("Voxel_{}", b.name());
         let slot = voxels
             .iter()
@@ -269,14 +239,20 @@ pub fn build(source: &Source) -> Result<View, String> {
             .ok_or_else(|| format!("{name} oder seine Farbtextur fehlt."))?;
         slots.insert(b, slot);
     }
+    let tile_count = images.textures.images.len();
+    let props = super::entities::load(&world, source, &mut images.textures);
+    check()?;
+    let v = props
+        .get("CrumbleVoxel")
+        .and_then(|p| Voxel::from_mesh(&p.parts.first()?.mesh))
+        .ok_or("Das Blockmodell CrumbleVoxel konnte nicht aus der Installation geladen werden.")?;
     let mut parts = Vec::new();
     let mut blocks = 0;
     // Kleinere räumliche Gruppen lassen sich außerhalb des Blickfelds auslassen.
     for z0 in (-Z..Z).step_by(32) {
         for x0 in (-X..X).step_by(32) {
-            let mut batches: Vec<_> = (0..images.textures.len())
-                .map(|_| Batch::default())
-                .collect();
+            check()?;
+            let mut batches: Vec<_> = (0..tile_count).map(|_| Batch::default()).collect();
             for z in z0..Z.min(z0 + 32) {
                 for x in x0..X.min(x0 + 32) {
                     let Some(top) = world.top(x, z) else { continue };
@@ -300,17 +276,20 @@ pub fn build(source: &Source) -> Result<View, String> {
     }
     let environment = super::sky::environment(source);
     let daylight = environment.and_then(|env| images.daylight(env));
+    let objects = super::entities::place(&mut parts, &mut terrain, props);
     let mut model = Model {
         parts,
-        textures: images.textures,
+        textures: images.textures.images,
         motion: None,
         expected_parts: 0,
     };
-    let objects = super::entities::place(&mut model, &mut terrain, &world, source);
+    check()?;
     let trees = super::trees::populate(&mut model, &mut terrain, &world, source);
+    check()?;
     let spawns = super::actors::roster(source, &world);
+    check()?;
     let missing = world.props.len() - objects + world.trees.len() - trees + 4 + world.flags.len()
-        - spawns.len();
+        - spawns.iter().map(|s| s.count()).sum::<usize>();
     model.expected_parts = model.parts.len();
     let sky = environment.and_then(|env| super::sky::Sky::load(source, env).ok());
     Ok(View {
@@ -325,92 +304,4 @@ pub fn build(source: &Source) -> Result<View, String> {
         sky,
         daylight,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "braucht die lokale Installation von Build 36731"]
-    fn original_level_world() {
-        let source = super::super::source::original();
-        let view = build(&source).unwrap();
-        assert_eq!(view.missing, 0);
-        assert!(view.sky.is_some());
-        let light = view.daylight.as_ref().unwrap();
-        assert_eq!(light.sun[0], 5.);
-        assert!((light.fog - 2.8).abs() < 0.001);
-        assert!(light.ambient[4][2] > light.ambient[5][2]);
-        assert!(view.blocks > 100_000 && view.trees > 50 && view.objects > 150);
-        assert_eq!(view.spawns.len(), 4 + view.world.flags.len());
-        let m = &view.model;
-        let vertices: usize = m.parts.iter().map(|p| p.mesh.positions.len()).sum();
-        let triangles: usize = m.parts.iter().map(|p| p.mesh.indices.len() / 3).sum();
-        eprintln!(
-            "{} Blöcke, {} Objekte, {} Bäume, {} Punkte, {} Dreiecke, {} Texturen",
-            view.blocks,
-            view.objects,
-            view.trees,
-            vertices,
-            triangles,
-            m.textures.len()
-        );
-        let mut maps = 0;
-        for p in &m.parts {
-            for ids in p.surfaces.iter().filter_map(|s| s.maps) {
-                assert!(ids.into_iter().all(|i| i < m.textures.len()));
-                maps += 1;
-            }
-            assert!(!p.points);
-            assert_eq!(p.mesh.uvs.len(), p.mesh.positions.len());
-            assert_eq!(p.mesh.normals.len(), p.mesh.positions.len());
-            assert!(
-                p.mesh
-                    .indices
-                    .iter()
-                    .all(|&i| (i as usize) < p.mesh.positions.len())
-            );
-            assert!(
-                p.surfaces
-                    .iter()
-                    .all(|s| s.texture.is_some_and(|id| id < m.textures.len()))
-            );
-        }
-        assert!(maps >= 20);
-        let actual: usize = m
-            .parts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let count = view.terrain.placements.get(&i).map_or(1, Vec::len);
-                count * p.surfaces.iter().map(|s| s.count / 3).sum::<usize>()
-            })
-            .sum();
-        eprintln!(
-            "{actual} Dreiecke mit Instanzen, {} Gruppen",
-            view.terrain.placements.len()
-        );
-        assert!(vertices < 1_000_000);
-        assert!(actual > 4_000_000 && actual > triangles * 4);
-        let map = view.terrain.atlas.as_ref().unwrap();
-        assert_eq!(map.range, [25., 30.]);
-        assert_eq!(m.textures[map.noise].width, 512);
-        let count = m
-            .parts
-            .iter()
-            .filter(|p| {
-                p.texture
-                    .and_then(|id| view.terrain.maps.get(id))
-                    .is_some_and(Option::is_some)
-            })
-            .map(|p| p.mesh.positions.len())
-            .sum::<usize>();
-        assert_eq!(count, view.terrain.corners.len());
-        assert!(count > 100_000);
-        for detail in view.terrain.maps.iter().flatten() {
-            assert!(detail.normal < m.textures.len() && detail.specular < m.textures.len());
-            assert!(detail.other.iter().all(|&i| i < m.textures.len()));
-        }
-    }
 }

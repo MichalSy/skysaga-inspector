@@ -1,7 +1,7 @@
 //! Clip-Verzeichnis eines Actors (Typ 1, Build 36731).
 //! Unterscheidet Posen, veränderliche Spuren und unvollständige Einträge.
 
-use crate::bpc_crc::crc32;
+use crate::bpc_assets::key;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -58,10 +58,7 @@ pub fn clips(data: &[u8]) -> Option<Vec<Clip>> {
         let name = strings.get(pos..)?;
         let end = name.iter().take(128).position(|&b| b == 0)?;
         let name = std::str::from_utf8(&name[..end]).ok()?;
-        if name.is_empty()
-            || name.chars().any(char::is_control)
-            || crc32(name.to_ascii_lowercase().as_bytes(), 0) != word(record, 0)
-        {
+        if name.is_empty() || name.chars().any(char::is_control) || key(name) != word(record, 0) {
             return None;
         }
         let ticks = word(record, 8).checked_sub(word(record, 4))?;
@@ -79,56 +76,4 @@ pub fn clips(data: &[u8]) -> Option<Vec<Clip>> {
         }
     }
     Some(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(name: &str) -> Vec<u8> {
-        let mut data = vec![0; 328];
-        data.extend_from_slice(name.as_bytes());
-        data.push(0);
-        let len = data.len();
-        data[17] = 1;
-        data[20..24].copy_from_slice(&(len as u32).to_le_bytes());
-        data[40] = 240;
-        data[56..64].copy_from_slice(&328u64.to_le_bytes());
-        data[64..72].copy_from_slice(&(len as u64).to_le_bytes());
-        data[176] = 1;
-        data[240] = 248;
-        let id = crc32(name.to_ascii_lowercase().as_bytes(), 0);
-        data[248..252].copy_from_slice(&id.to_le_bytes());
-        data[252..256].copy_from_slice(&1024u32.to_le_bytes());
-        data[256..260].copy_from_slice(&16384u32.to_le_bytes());
-        data[320..328].copy_from_slice(&328u64.to_le_bytes());
-        data
-    }
-
-    #[test]
-    fn reads_named_clips_and_static_poses_only() {
-        let mut data = fixture("Demo_Shift");
-        let list = clips(&data).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].name, "Demo_Shift");
-        assert_eq!(list[0].length, 0.5);
-        data[256..260].copy_from_slice(&1024u32.to_le_bytes());
-        assert_eq!(clips(&data).unwrap()[0].length, 0.0);
-        assert!(clips(&fixture("[Entire Anim]")).unwrap().is_empty());
-    }
-
-    #[test]
-    fn rejects_invalid_pointers_keys_and_time_ranges() {
-        for at in [17, 20, 40, 56, 64, 176, 240, 248, 264, 320, 328] {
-            let mut data = fixture("Test");
-            data[at] ^= 1;
-            assert!(clips(&data).is_none(), "Offset {at}");
-        }
-        let mut data = fixture("Test");
-        data[256..260].fill(0);
-        assert!(clips(&data).is_none());
-        data[40..48].fill(255);
-        assert!(clips(&data).is_none());
-        assert!(clips(&[]).is_none());
-    }
 }

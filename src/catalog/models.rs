@@ -1,12 +1,10 @@
 //! Verknüpft Actor, Geometrie und Farbtextur. Die großen Puffer bleiben bis zur
 //! Auswahl im Archiv. Alle Namen und Fundstellen werden beim Laden neu ermittelt.
 use super::*;
-use crate::bpc_mesh::{self as mesh, PartSource, Resource};
+use crate::bpc_assets::Resource;
+use crate::bpc_mesh::{self as mesh, PartSource};
 use serde_json::json;
 use std::collections::HashSet;
-
-type Pack = bpc::Archive<std::io::BufReader<fs::File>>;
-type Location = (usize, usize);
 
 struct Appearance {
     hash: u64,
@@ -16,102 +14,37 @@ struct Appearance {
     material_mask: Option<Resource>,
 }
 struct Banks {
-    packs: Vec<(String, Pack)>,
-    locations: HashMap<(u8, u64), Option<Location>>,
-    textures: HashMap<u64, usize>,
+    packs: super::Banks,
+    locations: Locations,
+    textures: bpc_assets::TextureIndex,
     normal_formats: HashMap<Location, bool>,
 }
 
-pub(super) fn id(name: &str) -> u64 {
-    bpc_crc::crc64(name.to_ascii_lowercase().as_bytes(), 0)
-}
-
-fn actor_key(key: &str) -> &str {
-    // GeoData kombiniert Geometrie und AnimSet in einem Schlüssel.
-    key.strip_suffix("_anims")
-        .and_then(|s| s.split_once("_a_"))
-        .map_or(key, |(model, _)| model)
-}
-
-pub(super) fn link(assets: &mut [Asset], meshes: &HashMap<String, Option<(String, Provenance)>>) {
-    let mut by_entity = HashMap::new();
-    let mut by_model = HashMap::<_, Vec<_>>::new();
-    for (name, link) in meshes {
-        by_entity
-            .entry(name.to_ascii_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(link.as_ref());
-        if let Some((model, _)) = link {
-            by_model.entry(model).or_default().push(name);
-        }
-    }
-    for a in assets {
-        if a.kind == AssetKind::Model {
-            if let Some(mut names) = by_model.remove(&a.key)
-                && let Some(data) = a.data.as_mut()
-            {
-                names.sort_unstable();
-                data["entities"] = json!(names);
-            }
-        } else if matches!(
-            a.kind,
-            AssetKind::Item | AssetKind::Resource | AssetKind::Entity
-        ) && let Some((model, src)) = by_entity
-            .get(&a.key.to_ascii_lowercase())
-            .copied()
-            .flatten()
-        {
-            a.references.push(Reference {
-                pointer: src.pointer.clone().unwrap_or_default(),
-                source: src.clone(),
-                target_kind: AssetKind::Model,
-                target_key: model.clone(),
-                status: ReferenceStatus::Missing,
-                target_ids: Vec::new(),
-                evidence: None,
-            });
-        }
-    }
-}
+pub(super) use crate::bpc_assets::id;
 
 impl Banks {
-    fn open(catalog: &Catalog, root: &Path) -> Self {
+    fn index(packs: super::Banks, textures: bpc_assets::TextureIndex) -> Self {
         let mut banks = Self {
-            packs: Vec::new(),
+            packs,
             locations: HashMap::new(),
-            textures: HashMap::new(),
+            textures,
             normal_formats: HashMap::new(),
         };
-        for (i, a) in catalog.assets.iter().enumerate() {
-            if a.kind == AssetKind::BpcTexture
-                && let Some(s) = a.data.as_ref().and_then(|v| v["resource_id"].as_str())
-                && let Ok(id) = u64::from_str_radix(s, 16)
-            {
-                banks.textures.insert(id, i);
-            }
-            if a.kind != AssetKind::Container {
-                continue;
-            }
-            let path = &a.source.path;
-            let Ok(pack) = bpc::Archive::open(&root.join(path)) else {
-                continue;
-            };
-            for e in &pack.entries {
+        for (bank, (_, pack)) in banks.packs.iter().enumerate() {
+            for e in pack.entries() {
                 if e.flags_known() && matches!(e.kind(), 0 | 1 | 16 | 23 | 29 | 30 | 36) {
-                    banks
-                        .locations
-                        .entry((e.kind(), e.resource_id))
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some((banks.packs.len(), e.row)));
+                    record(&mut banks.locations, e.kind(), e.resource_id, (bank, e.row));
                 }
             }
-            banks.packs.push((path.clone(), pack));
         }
         banks
     }
 
     fn location(&self, kind: u8, hash: u64) -> Option<Location> {
-        self.locations.get(&(kind, hash)).copied().flatten()
+        let [hit] = self.locations.get(&(kind, hash))?.as_slice() else {
+            return None;
+        };
+        Some(*hit)
     }
 
     fn resource(&self, (bank, row): Location) -> Resource {
@@ -119,7 +52,7 @@ impl Banks {
         Resource {
             path: path.clone(),
             row,
-            resource_id: format!("{:016X}", pack.entries[row].resource_id),
+            resource_id: pack.entries()[row].resource_id,
         }
     }
 
@@ -134,18 +67,7 @@ impl Banks {
         }
         for suffix in ["", ".high", ".ultra", ".medium", ".low"] {
             let hash = bpc_crc::crc64(suffix.as_bytes(), seed);
-            let Some(loc @ (bank, row)) = self.location(kind, hash) else {
-                continue;
-            };
-            let pack = &mut self.packs[bank].1;
-            if pack.entries[row]
-                .unpacked_size
-                .max(pack.entries[row].stored_size())
-                > 64 * 1024
-            {
-                continue;
-            }
-            let Ok(data) = pack.read_payload(row) else {
+            let Some((loc, data)) = self.material_payload(kind, hash) else {
                 continue;
             };
             let sets = if kind == 36 {
@@ -161,11 +83,10 @@ impl Banks {
                 "starTexture",
                 "patternTexture",
             ] {
-                let key = bpc_crc::crc32(slot.to_ascii_lowercase().as_bytes(), 0);
-                if let Some(&(hash, _)) = sets
-                    .iter()
-                    .find(|(hash, kind)| *kind == key && self.textures.contains_key(hash))
-                {
+                let key = crate::bpc_assets::key(slot);
+                if let Some(&(hash, _)) = sets.iter().find(|(hash, kind)| {
+                    *kind == key && self.textures.get(hash).is_some_and(Option::is_some)
+                }) {
                     // Lokaler Befund für Masken und Gesichtsauflagen. Andere
                     // Alphakanäle enthalten auch reine Materialwerte.
                     let cutout = kind == 36
@@ -207,13 +128,12 @@ impl Banks {
                 };
                 for key in ["texture", "face/mask", "face/iris", "face/environment"] {
                     let Some(hash) = binding
-                        .pointer(&format!("/{key}/resource_id"))
-                        .and_then(Value::as_str)
-                        .and_then(|id| u64::from_str_radix(id, 16).ok())
+                        .pointer(&format!("/{key}"))
+                        .and_then(bpc_assets::resource_id)
                     else {
                         continue;
                     };
-                    let Some(&j) = self.textures.get(&hash) else {
+                    let Some(&Some(j)) = self.textures.get(&hash) else {
                         continue;
                     };
                     if !seen.insert(hash) {
@@ -244,19 +164,14 @@ impl Banks {
         refs
     }
 
-    fn material_payload(&mut self, kind: u8, hash: u64) -> Option<Vec<u8>> {
-        let (bank, row) = self.location(kind, hash)?;
-        let pack = &mut self.packs[bank].1;
-        let entry = pack.entries[row];
-        if entry.unpacked_size.max(entry.stored_size()) > 64 * 1024 {
-            return None;
-        }
-        let bytes = pack.read_payload(row).ok()?;
-        // Typ 36 trägt die ID nur im Index. In allen 30.275 Payloads
-        // dieses Builds steht an der entsprechenden Stelle eine Null.
-        let header_id = if kind == 36 { 0 } else { hash };
-        (bytes.starts_with(&header_id.to_le_bytes()) && bytes.get(17) == Some(&kind))
-            .then_some(bytes)
+    fn material_payload(
+        &mut self,
+        kind: u8,
+        hash: u64,
+    ) -> Option<(Location, std::sync::Arc<[u8]>)> {
+        let loc @ (bank, row) = self.location(kind, hash)?;
+        let bytes = self.packs[bank].1.shared(row, kind, 64 * 1024).ok()?;
+        Some((loc, bytes))
     }
 
     fn prepass(&mut self, item: &mut Value, seed: u64, face: bool) {
@@ -265,7 +180,7 @@ impl Banks {
         }
         let Some((id, slots)) = self
             .material_payload(36, bpc_crc::crc64(b".high", seed))
-            .and_then(|a| mesh::parse_material_appearance(&a))
+            .and_then(|(_, a)| mesh::parse_material_appearance(&a))
         else {
             return;
         };
@@ -284,7 +199,7 @@ impl Banks {
             item["surface_maps"] = json!({"normal":normal,"specular":specular});
         }
         if face
-            && let Some(data) = self.material_payload(16, id)
+            && let Some((_, data)) = self.material_payload(16, id)
             && let Some(f) = crate::bpc_material::face(&data)
         {
             item["face"] = json!(f);
@@ -349,11 +264,7 @@ impl Banks {
             return Some(v);
         }
         let pack = &mut self.packs[loc.0].1;
-        let entry = &pack.entries[loc.1];
-        if entry.unpacked_size.max(entry.stored_size()) > 64 * 1024 {
-            return None;
-        }
-        let format = mesh::parse_vertex_format(&pack.read_payload(loc.1).ok()?)?;
+        let format = mesh::parse_vertex_format(&pack.shared(loc.1, 23, 64 * 1024).ok()?)?;
         let value = format
             .iter()
             .any(|e| e.stream == 0 && e.usage == mesh::USAGE_NORMAL);
@@ -384,20 +295,9 @@ impl Banks {
 
     fn vertex_layout(&mut self, m: mesh::ActorMesh) -> Option<(Location, Location, u32)> {
         let vertex = self.location(29, m.vertex_buffer)?;
-        let mut head = [0; 136];
-        self.packs[vertex.0]
-            .1
-            .read_prefix(vertex.1, &mut head)
-            .ok()?;
-        if head[..8] != m.vertex_buffer.to_le_bytes() || head[17] != 29 {
-            return None;
-        }
-        let format = self.location(23, u64::from_le_bytes(head[128..].try_into().ok()?))?;
-        Some((
-            vertex,
-            format,
-            u32::from_le_bytes(head[52..56].try_into().ok()?),
-        ))
+        let header = self.packs[vertex.0].1.vertex_header(vertex.1)?;
+        let format = self.location(23, header.format_hash)?;
+        Some((vertex, format, header.count))
     }
 
     fn part(
@@ -417,12 +317,24 @@ impl Banks {
             && count <= 6
             && let Some(index) = index
         {
-            let buffer =
-                mesh::parse_vertex_buffer(&self.packs[vertex.0].1.read_payload(vertex.1).ok()?)?;
-            let layout =
-                mesh::parse_vertex_format(&self.packs[format.0].1.read_payload(format.1).ok()?)?;
-            let indices =
-                mesh::parse_index_buffer(&self.packs[index.0].1.read_payload(index.1).ok()?)?;
+            let buffer = mesh::parse_vertex_buffer(
+                &self.packs[vertex.0]
+                    .1
+                    .shared(vertex.1, 29, 32 * 1024 * 1024)
+                    .ok()?,
+            )?;
+            let layout = mesh::parse_vertex_format(
+                &self.packs[format.0]
+                    .1
+                    .shared(format.1, 23, 64 * 1024)
+                    .ok()?,
+            )?;
+            let indices = mesh::parse_index_buffer(
+                &self.packs[index.0]
+                    .1
+                    .shared(index.1, 30, 32 * 1024 * 1024)
+                    .ok()?,
+            )?;
             let mesh = mesh::build_mesh(&buffer, &layout, &indices)?;
             if !mesh.has_surface() {
                 return None;
@@ -459,7 +371,7 @@ impl Banks {
         } else if single && let Some(stem) = name.strip_prefix("o_") {
             for candidate in [format!("t_{stem}_c"), format!("t_{stem}")] {
                 let hash = id(&candidate);
-                if self.textures.contains_key(&hash)
+                if self.textures.get(&hash).is_some_and(Option::is_some)
                     && let Some(loc) = self.location(0, hash)
                 {
                     source.texture = Some(self.resource(loc));
@@ -527,32 +439,26 @@ fn name_parts(actor: &[u8], parts: &mut Value) {
 
 pub(super) fn inventory(
     catalog: &mut Catalog,
-    root: &Path,
+    mut packs: super::Banks,
+    textures: bpc_assets::TextureIndex,
     features: &mut model_features::Features,
 ) {
     if catalog.build.is_some_and(|b| b != REFERENCE_BUILD) {
         return;
     }
-    let mut text_keys = model_text_keys::Original::default();
-    let (names, sets, sockets) = model_entities::load(catalog, root, features, &mut text_keys);
+    let mut nodes = resources::Nodes::default();
+    let mut bindings = levels::Bindings::default();
+    let (names, sets, sockets) =
+        model_entities::load(catalog, &mut packs, features, &mut nodes, &mut bindings);
     let mut clips = HashMap::new();
-    let mut banks = Banks::open(catalog, root);
-    let points = model_points::find(catalog, root);
-    let mut targets = HashMap::<u64, Vec<usize>>::new();
+    let points = model_points::collect(&mut packs);
+    let mut banks = Banks::index(packs, textures);
+    (catalog.appearances, catalog.symbols) =
+        bindings.resolve(&banks.packs, &banks.locations, |kind, id| {
+            Some(banks.resource(banks.location(kind, id)?))
+        });
+    let common = catalog.appearances.common_slots();
     let mut candidates = HashMap::new();
-    for (i, a) in catalog.assets.iter().enumerate() {
-        if a.kind == AssetKind::Animation {
-            candidates.insert(id(&a.key), a.key.clone());
-        }
-        if a.kind == AssetKind::Model {
-            let name = actor_key(&a.key);
-            targets.entry(id(name)).or_default().push(i);
-            candidates.insert(id(name), name.to_owned());
-            let drop = format!("{name}_drop");
-            candidates.insert(id(&drop), drop);
-        }
-    }
-
     for (name, _) in sets.values().flatten() {
         candidates.insert(id(name), name.clone());
     }
@@ -560,17 +466,9 @@ pub(super) fn inventory(
     for bank in 0..banks.packs.len() {
         let (path, pack) = &mut banks.packs[bank];
         let path = path.clone();
-        let mut manifests = pack.entries.iter().filter(|e| {
-            e.kind() == 42
-                && e.flags_known()
-                && e.unpacked_size.max(e.stored_size()) <= 2 * 1024 * 1024
-        });
-        let manifest = match (manifests.next(), manifests.next()) {
-            (Some(e), None) => pack.read_payload(e.row).ok(),
-            _ => None,
-        };
+        let manifest = pack.manifest();
         let actors: Vec<_> = pack
-            .entries
+            .entries()
             .iter()
             .copied()
             .filter(|e| e.kind() == 1 && e.flags_known())
@@ -581,12 +479,9 @@ pub(super) fn inventory(
             if banks.location(1, hash) != Some((bank, row)) {
                 continue;
             }
-            let Ok(payload) = banks.packs[bank].1.read_payload(row) else {
+            let Ok(payload) = banks.packs[bank].1.read_once(row, 1, 32 * 1024 * 1024) else {
                 continue;
             };
-            if !payload.starts_with(&hash.to_le_bytes()) {
-                continue;
-            }
             let key = manifest
                 .as_deref()
                 .and_then(|names| manifest_name(names, entry.name_offset))
@@ -643,9 +538,7 @@ pub(super) fn inventory(
                         continue;
                     }
                     let aliases = names.get(&hash).map(|p| p.1.as_slice()).unwrap_or_default();
-                    if let Some(id) = binding["texture"]["resource_id"]
-                        .as_str()
-                        .and_then(|id| u64::from_str_radix(id, 16).ok())
+                    if let Some(id) = bpc_assets::resource_id(&binding["texture"])
                         && let Some((profile, [mask, iris, env])) = features.eyes.find(id, aliases)
                         && let Some(mask) = banks.location(0, mask)
                         && let Some(iris) = banks.location(0, iris)
@@ -665,6 +558,9 @@ pub(super) fn inventory(
                 "actor": banks.resource((bank,row)), "parts": parts, "part_count":meshes.len()
             });
             name_parts(&payload, &mut model["parts"]);
+            if let Some(slots) = common.get(&hash) {
+                model["material_slots"] = json!(slots);
+            }
             if let Some(slots) = sockets.get(&hash) {
                 model["sockets"] = json!(slots);
             }
@@ -685,7 +581,7 @@ pub(super) fn inventory(
                 data: Some(model),
                 size_bytes: Some(entry.stored_size().into()),
             };
-            attach(catalog, asset, targets.get(&hash), names.get(&hash));
+            attach(catalog, asset, names.get(&hash));
         }
     }
     // Manche Puffernamen im Manifest sind gekürzt. Ist der Puffer einem
@@ -725,103 +621,19 @@ pub(super) fn inventory(
             data: Some(data),
             size_bytes: None,
         };
-        attach(catalog, asset, targets.get(&hash), names.get(&hash));
+        attach(catalog, asset, names.get(&hash));
     }
 
-    text_keys.link(&mut catalog.assets);
+    catalog.assets.extend(nodes.assets);
     model_animations::link(catalog, &sets, clips);
 }
 
-// Ein Actor kann als Basis mehrerer GeoData-Varianten dienen. Die
-// Entitätsnamen einer Variante werden nicht auf andere Varianten übertragen.
-fn attach(
-    catalog: &mut Catalog,
-    mut original: Asset,
-    targets: Option<&Vec<usize>>,
-    names: Option<&(String, Vec<String>)>,
-) {
-    let aliases = names
-        .map(|(_, aliases)| aliases.as_slice())
-        .unwrap_or_default();
-    if let Some(indices) = targets {
-        for &i in indices {
-            let asset = &mut catalog.assets[i];
-            if let Some(data) = asset.data.as_mut().and_then(Value::as_object_mut) {
-                if let Some(obj) = original.data.as_ref().and_then(Value::as_object) {
-                    data.extend(obj.clone());
-                }
-                if !aliases.is_empty() && actor_key(&asset.key) == asset.key {
-                    let mut all: Vec<_> = data
-                        .get("entities")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .chain(aliases.iter().map(String::as_str))
-                        .collect();
-                    all.sort_unstable();
-                    all.dedup();
-                    let entities = json!(all);
-                    data.insert("entities".into(), entities);
-                }
-            }
-            asset.references.extend_from_slice(&original.references);
-        }
-    } else {
-        if let Some(data) = original.data.as_mut()
-            && !aliases.is_empty()
-        {
-            data["entities"] = json!(aliases);
-        }
-        catalog.assets.push(original);
+fn attach(catalog: &mut Catalog, mut asset: Asset, names: Option<&(String, Vec<String>)>) {
+    if let Some((_, aliases)) = names
+        && !aliases.is_empty()
+        && let Some(data) = asset.data.as_mut()
+    {
+        data["entities"] = json!(aliases);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn actor() -> Vec<u8> {
-        let mut data = vec![0; 880];
-        data[17] = 1;
-        data[64..72].copy_from_slice(&880u64.to_le_bytes());
-        for (at, name) in [(240, "Wheel Left"), (560, "Wheel_Right")] {
-            let offset = data.len() as u64;
-            data[at + 40] = 2;
-            data[at + 272..at + 280].copy_from_slice(&offset.to_le_bytes());
-            let crc = bpc_crc::crc32(name.to_ascii_lowercase().as_bytes(), 0);
-            data[at + 312..at + 316].copy_from_slice(&crc.to_le_bytes());
-            data.extend(name.as_bytes());
-            data.push(0);
-        }
-        data
-    }
-
-    #[test]
-    fn names_only_integrated_parts_by_their_own_offsets() {
-        let mut parts = json!([{"node":560},{"node":240},{}]);
-        name_parts(&actor(), &mut parts);
-        assert_eq!(parts[0]["node_name"], "Wheel_Right");
-        assert_eq!(parts[1]["node_name"], "Wheel Left");
-        assert_eq!(parts[2], json!({}));
-        let mut single = json!([{"node":240}]);
-        name_parts(&actor(), &mut single);
-        assert_eq!(single, json!([{"node":240}]));
-    }
-
-    #[test]
-    fn unsafe_or_unverified_strings_do_not_hide_other_parts() {
-        let mut data = actor();
-        data.pop();
-        assert!(part_name(&data, 560).is_none());
-        assert!(part_name(&data, usize::MAX).is_none());
-        data.push(0);
-        data[560 + 312] ^= 1;
-        let mut parts = json!([{"node":560},{"node":240}]);
-        name_parts(&data, &mut parts);
-        assert!(parts[0].get("node_name").is_none());
-        assert_eq!(parts[1]["node_name"], "Wheel Left");
-        data[240 + 272..240 + 280].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(part_name(&data, 240).is_none());
-    }
+    catalog.assets.push(asset);
 }

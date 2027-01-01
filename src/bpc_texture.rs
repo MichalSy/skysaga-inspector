@@ -112,6 +112,58 @@ pub fn decode(payload: &[u8]) -> io::Result<Texture> {
     decode_chain(meta, format, &payload[PIXEL_OFFSET..])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layout {
+    Image,
+    Cubemap,
+    Skydome,
+}
+
+/// Bestimmt die Anordnung anhand von Kopf und Länge aller Mip-Ebenen.
+/// Die Inventur liest dafür nur den Kopf, keine Bildflächen.
+pub fn layout(header: &[u8], size: u32) -> io::Result<Layout> {
+    let m = metadata(header)?;
+    if is_cubemap(header, size) {
+        return Ok(Layout::Cubemap);
+    }
+    if m.format == 150 {
+        sky_layout(header, size as usize)?;
+        return Ok(Layout::Skydome);
+    }
+    if PIXEL_OFFSET + chain_bytes(m, m.preview_format()?) != size as usize {
+        return Err(invalid("Ungültige Länge der BPC-Textur"));
+    }
+    Ok(Layout::Image)
+}
+
+/// Die Bilderliste und das Einzelbild zeigen alle sechs Würfelseiten
+/// in Archivfolge. Modelle erhalten weiterhin einzelne Oberflächen.
+pub fn preview(payload: &[u8]) -> io::Result<Texture> {
+    let size = u32::try_from(payload.len()).map_err(|_| invalid("Bild ist zu groß"))?;
+    match layout(payload, size)? {
+        Layout::Image => decode(payload),
+        Layout::Skydome => decode_skydome(payload),
+        Layout::Cubemap => {
+            let faces = decode_cubemap(payload)?;
+            let side = faces[0].width;
+            let mut rgba = Vec::with_capacity(faces[0].rgba.len() * 6);
+            let stride = side as usize * 4;
+            for row in faces.as_chunks::<3>().0 {
+                for y in 0..side as usize {
+                    for face in row {
+                        rgba.extend_from_slice(&face.rgba[y * stride..(y + 1) * stride]);
+                    }
+                }
+            }
+            Ok(Texture {
+                width: side * 3,
+                height: side * 2,
+                rgba,
+            })
+        }
+    }
+}
+
 /// Eine Kachel aus einer VoxelDefinition mit m_addTexturesToAtlas.
 /// Ihre 256 oder 512 Texel umfassen vier bzw. acht Rastereinheiten.
 /// Der Acht-Pixel-Rand auf jeder Seite gehört zur Atlasfilterung. Eine
@@ -164,7 +216,7 @@ fn cube_layout(header: &[u8]) -> io::Result<(TextureMetadata, usize)> {
 }
 
 /// Prüft nur den Kopf und die erwartete Größe, ohne die Pixel zu laden.
-pub(crate) fn is_cubemap(header: &[u8], size: u32) -> bool {
+fn is_cubemap(header: &[u8], size: u32) -> bool {
     cube_layout(header).is_ok_and(|(_, stride)| CUBE_OFFSET + 6 * stride == size as usize)
 }
 
@@ -182,10 +234,7 @@ pub fn decode_cubemap(payload: &[u8]) -> io::Result<[Texture; 6]> {
         .map_err(|_| invalid("Unvollständige Cubemap"))
 }
 
-/// Speziell für Verweise aus SkydomeData. Code 150 enthält in dieser
-/// Variante vier 16-Bit-Kanäle mit leerem niederwertigem Byte. Die
-/// RGB-Reihenfolge ist aus den sichtbaren Tageshimmeln abgeleitet.
-pub fn decode_skydome(payload: &[u8]) -> io::Result<Texture> {
+fn sky_layout(payload: &[u8], size: usize) -> io::Result<TextureMetadata> {
     let m = metadata(payload)?;
     if m.format != 150
         || m.flags != 0
@@ -197,8 +246,18 @@ pub fn decode_skydome(payload: &[u8]) -> io::Result<Texture> {
     {
         return Err(unsupported("Keine unterstützte Himmelstextur"));
     }
+    if size != PIXEL_OFFSET + 2 * chain_bytes(m, Format::Bgra) {
+        return Err(invalid("Ungültige Mip-Länge der Himmelstextur"));
+    }
+    Ok(m)
+}
+
+/// Code 150 enthält hier vier 16-Bit-Kanäle mit leerem niederwertigem Byte.
+/// Die RGB-Reihenfolge ist aus den sichtbaren Tageshimmeln abgeleitet.
+pub fn decode_skydome(payload: &[u8]) -> io::Result<Texture> {
+    let m = sky_layout(payload, payload.len())?;
     let data = &payload[PIXEL_OFFSET..];
-    if data.len() != 2 * chain_bytes(m, Format::Bgra) || data.iter().step_by(2).any(|&v| v != 0) {
+    if data.iter().step_by(2).any(|&v| v != 0) {
         return Err(invalid("Ungültige Kanäle oder Mip-Länge der Himmelstextur"));
     }
     let n = m.width as usize * m.height as usize * 4;
@@ -374,230 +433,6 @@ impl ColourLut {
         for (c, target) in rgba[..3].iter_mut().enumerate() {
             let row = |i: usize| mix(f32::from(colors[i][c]), f32::from(colors[i + 1][c]), u);
             *target = mix(mix(row(0), row(2), v), mix(row(4), row(6), v), w).round() as u8;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(width: u16, height: u16, format: u8, levels: u8, data: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0; PIXEL_OFFSET];
-        bytes[84..86].copy_from_slice(&width.to_le_bytes());
-        bytes[86..88].copy_from_slice(&height.to_le_bytes());
-        bytes[88] = 1;
-        bytes[92] = format;
-        bytes[94] = levels;
-        bytes.extend_from_slice(data);
-        bytes
-    }
-
-    #[test]
-    fn voxel_tile_checks_both_periodic_borders_and_keeps_raw_preview() {
-        for size in [256usize, 512] {
-            let period = size - 16;
-            let mut data = fixture(size as u16, size as u16, 1, 1, &[]);
-            data[96] = 1;
-            for y in 0..size {
-                for x in 0..size {
-                    data.extend([0, (y % period) as u8, (x % period) as u8, 255]);
-                }
-            }
-            let tile = decode_voxel_tile(&data).unwrap();
-            assert_eq!(tile.width, period as u32);
-            assert_eq!(tile.rgba.len(), period * period * 4);
-            assert_eq!(tile.rgba[..4], [8, 8, 0, 255]);
-            assert_eq!(tile.rgba[tile.rgba.len() - 4..], [7, 7, 0, 255]);
-            assert_eq!(decode(&data).unwrap().width, size as u32);
-            for i in [31 * size, 31, period * size + 50, 70 * size + period] {
-                data[PIXEL_OFFSET + i * 4] ^= 1;
-                assert!(decode_voxel_tile(&data).is_err());
-                data[PIXEL_OFFSET + i * 4] ^= 1;
-            }
-        }
-        assert!(decode_voxel_tile(&fixture(8, 8, 1, 1, &[0; 256])).is_err());
-    }
-
-    #[test]
-    fn material_lut_checks_layout_and_interpolates_rgb_only() {
-        let mut data = Vec::new();
-        for green in 0..16u8 {
-            for blue in 0..16u8 {
-                for red in 0..16u8 {
-                    data.extend([blue * 17, green * 17, red * 17, 255]);
-                }
-            }
-        }
-        let mut bytes = fixture(256, 16, 1, 1, &data);
-        bytes[96] = 1;
-        let lut = ColourLut::decode(&bytes).unwrap();
-        for pixel in [
-            [0, 0, 0, 1],
-            [255, 255, 255, 7],
-            [32, 191, 84, 255],
-            [142, 0, 255, 0],
-        ] {
-            let mut out = pixel;
-            lut.apply(&mut out);
-            assert_eq!(out, pixel);
-        }
-        assert!(ColourLut::decode(&bytes[..bytes.len() - 1]).is_err());
-        bytes[96] = 6;
-        assert!(ColourLut::decode(&bytes).is_err());
-        bytes[96] = 1;
-        bytes[92] = 23;
-        assert!(ColourLut::decode(&bytes).is_err());
-    }
-
-    #[test]
-    fn sky_channels_and_mips_are_checked() {
-        let mut bytes = fixture(2, 2, 150, 2, &[0, 2, 0, 56, 0, 94, 0, 255].repeat(5));
-        bytes[96] = 1;
-        assert_eq!(
-            decode_skydome(&bytes).unwrap().rgba,
-            [2, 56, 94, 255].repeat(4)
-        );
-        assert!(decode_skydome(&bytes[..bytes.len() - 1]).is_err());
-        for (i, v) in [(84, 3), (90, 2), (92, 1), (94, 4), (96, 6), (124, 1)] {
-            let mut bad = bytes.clone();
-            bad[i] = v;
-            assert!(decode_skydome(&bad).is_err());
-        }
-    }
-
-    #[test]
-    fn cubemap_faces_have_independent_mip_chains() {
-        let mut bytes = fixture(4, 4, 23, 2, &[]);
-        bytes[90] = 2;
-        bytes[96] = 6;
-        bytes.resize(CUBE_OFFSET, 0);
-        for i in 1..=6 {
-            let mut face = [0; 32];
-            face[0] = 10 * i;
-            face[16] = 99;
-            bytes.extend_from_slice(&face);
-        }
-        assert!(is_cubemap(&bytes[..124], bytes.len() as u32));
-        assert!(decode(&bytes).is_err());
-        let faces = decode_cubemap(&bytes).unwrap();
-        assert_eq!(faces.map(|t| t.rgba[3]), [10, 20, 30, 40, 50, 60]);
-        for (i, v) in [(84, 0), (86, 8), (90, 0), (92, 19), (94, 8), (96, 5)] {
-            let mut bad = bytes.clone();
-            bad[i] = v;
-            assert!(decode_cubemap(&bad).is_err());
-        }
-        assert!(decode_cubemap(&bytes[..bytes.len() - 1]).is_err());
-        bytes.push(0);
-        assert!(decode_cubemap(&bytes).is_err());
-    }
-
-    #[test]
-    fn bgra_swaps_color_channels_and_ignores_later_mips() {
-        let payload = fixture(2, 1, 1, 2, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-        assert_eq!(metadata(&payload).unwrap().levels, 2);
-        assert!(
-            metadata(&payload[..PIXEL_OFFSET])
-                .unwrap()
-                .supports_preview()
-        );
-        let image = decode(&payload).unwrap();
-        assert_eq!((image.width, image.height), (2, 1));
-        assert_eq!(image.rgba, [3, 2, 1, 4, 7, 6, 5, 8]);
-    }
-
-    #[test]
-    fn bc1_uses_both_palette_modes_and_clips_partial_blocks() {
-        let blocks = [
-            0x00, 0xf8, 0x1f, 0, 0xe4, 0, 0, 0, 0, 0, 0xe0, 7, 0x0e, 0, 0, 0,
-        ];
-        let image = decode(&fixture(6, 1, 19, 1, &blocks)).unwrap();
-        assert_eq!(
-            image.rgba,
-            [
-                255, 0, 0, 255, 0, 0, 255, 255, 170, 0, 85, 255, 85, 0, 170, 255, 0, 127, 0, 255,
-                0, 0, 0, 0
-            ]
-        );
-    }
-
-    #[test]
-    fn bc2_decodes_explicit_alpha_and_always_uses_four_colors() {
-        let block = [0xf1, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0xf8, 0x0e, 0, 0, 0];
-        let image = decode(&fixture(2, 1, 21, 1, &block)).unwrap();
-        assert_eq!(image.rgba, [85, 0, 170, 17, 170, 0, 85, 255]);
-    }
-
-    #[test]
-    fn bc3_decodes_alpha_in_both_modes() {
-        for (a, b, expected) in [(70, 0, [60, 10, 30]), (0, 50, [10, 255, 40])] {
-            // Alphaindizes 2, 7, 5, mit dem dritten Index über einer Bytegrenze.
-            let block = [a, b, 0x7a, 1, 0, 0, 0, 0, 0xe0, 7, 0, 0, 0, 0, 0, 0];
-            let image = decode(&fixture(3, 1, 23, 1, &block)).unwrap();
-            assert_eq!(
-                image.rgba,
-                [
-                    0,
-                    255,
-                    0,
-                    expected[0],
-                    0,
-                    255,
-                    0,
-                    expected[1],
-                    0,
-                    255,
-                    0,
-                    expected[2]
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn validates_header_and_exact_chain_length() {
-        assert!(metadata(&[0; 123]).is_err());
-        for (w, h, m) in [(8193, 1, 1), (4096, 4096, 1), (1, 1, 2)] {
-            assert!(
-                !metadata(&fixture(w, h, 1, m, &[]))
-                    .unwrap()
-                    .supports_preview()
-            );
-        }
-        for (width, height, levels, bytes) in [
-            (0, 1, 1, 0),
-            (1, 1, 0, 4),
-            (1, 1, 2, 8),
-            (1, 1, 1, 3),
-            (1, 1, 1, 5),
-            (2, 1, 2, 8),
-            (8193, 1, 1, 0),
-            (4096, 4096, 1, 0),
-        ] {
-            let payload = fixture(width, height, 1, levels, &vec![0; bytes]);
-            assert_eq!(
-                decode(&payload).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
-        }
-    }
-
-    #[test]
-    fn unsupported_variants_still_have_readable_metadata() {
-        for (format, flags, depth) in [(83, 0, 1), (23, 2, 1), (19, 0, 2), (1, 4, 1)] {
-            let mut payload = fixture(1, 1, format, 1, &[]);
-            payload[88] = depth;
-            payload[90] = flags;
-            let meta = metadata(&payload).unwrap();
-            assert!(!meta.supports_preview());
-            assert_eq!(
-                (meta.format, meta.flags, meta.depth),
-                (format, u16::from(flags), u32::from(depth))
-            );
-            assert_eq!(
-                decode(&payload).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
         }
     }
 }

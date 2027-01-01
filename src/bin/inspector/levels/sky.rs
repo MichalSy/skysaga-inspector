@@ -1,11 +1,8 @@
 //! Nur freie Himmelsbereiche des originalen Waldpanoramas. Kein Gebäude
 //! und kein Baum der Cubemap wird auf die bewegliche Kamera projiziert.
-use super::{
-    super::model_view::WorldView,
-    source::{Source, hex, location},
-};
+use super::{super::model_view::WorldView, source::Source};
 use eframe::egui::{self, Color32, Rect, pos2};
-use skysaga_inspector::bpc_texture::{Texture, decode_cubemap};
+use skysaga_inspector::bpc_texture::Texture;
 
 pub struct Sky([Texture; 6]);
 
@@ -18,26 +15,11 @@ pub fn environment(s: &Source) -> Option<&serde_json::Value> {
 
 impl Sky {
     pub fn load(s: &Source, entry: &serde_json::Value) -> Result<Self, String> {
-        let link = &entry["m_teleporterCubemap"];
-        let (bank, row) = location(link).ok_or("Der Verweis auf das Waldpanorama fehlt.")?;
-        let mut archive = s.archive(bank).ok_or("Die Bank des Waldpanoramas fehlt.")?;
-        let item = archive.entries.get(row).ok_or("Das Waldpanorama fehlt.")?;
-        if item.kind() != 0
-            || item.unpacked_size != 2_097_304
-            || Some(item.resource_id) != hex(&link["id"])
-        {
-            return Err("Unbekanntes Panoramaformat.".into());
-        }
-        let data = archive.read_payload(row).map_err(|e| e.to_string())?;
-        if data.get(..8)
-            != hex(&link["id"])
-                .map(u64::to_le_bytes)
-                .as_ref()
-                .map(|b| b.as_slice())
-        {
-            return Err("Falsche Panorama-ID.".into());
-        }
-        decode_cubemap(&data).map(Self).map_err(|e| e.to_string())
+        let link = s
+            .loader
+            .resolve(&entry["m_teleporterCubemap"], 0)
+            .ok_or("Der Verweis auf das Waldpanorama fehlt.")?;
+        s.loader.cubemap(&link).map(Self).map_err(|e| e.to_string())
     }
 
     fn sample(&self, index: usize, u: f32, v: f32) -> [f32; 3] {

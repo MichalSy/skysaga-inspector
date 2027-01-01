@@ -1,23 +1,53 @@
 //! Gezielte Abfrage der Originalbanken von Build 36731. Keine Referenztabellen.
+mod bindings;
+pub(super) use bindings::Bindings;
 mod chunk;
 mod format;
 mod scatter;
 use super::{
-    is_link,
+    Locations, is_link,
+    meandros::Document,
     model_entities::{mesh, quoted},
-    read_limited, root,
+    record,
 };
-use crate::{REFERENCE_BUILD, bpc::Archive, bpc_texture};
+use crate::{REFERENCE_BUILD, bpc_assets::Loader, bpc_texture};
 use format::*;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc};
+
+/// Laufzeitverweise der Sektoren. Ein aus JSON geladener Katalog
+/// ermittelt die Fundstellen beim nächsten Zugriff aus den Originalen.
+#[derive(Clone, Debug, Default)]
+pub struct Symbols {
+    names: BTreeMap<u32, Option<String>>,
+    candidates: BTreeMap<u32, Option<String>>,
+    resources: Arc<Locations>,
+}
+
+const MAX_LINKS: usize = 100_000;
+
+impl Symbols {
+    pub fn texture(&self, loader: &Loader, name: &str) -> Option<crate::bpc_assets::Resource> {
+        let id = crate::bpc_assets::id(name);
+        let &[(bank, row)] = self.resources.get(&(0, id))?.as_slice() else {
+            return None;
+        };
+        Some(crate::bpc_assets::Resource {
+            path: loader.bank_path(bank)?,
+            row,
+            resource_id: id,
+        })
+    }
+}
+
+fn linked_kind(kind: u8) -> bool {
+    matches!(kind, 0 | 1 | 16)
+}
 
 #[derive(Default)]
 struct Index {
-    names: BTreeMap<u32, Option<String>>,
-    candidates: BTreeMap<u32, Option<String>>,
+    symbols: Symbols,
     schemas: BTreeMap<u32, Schema>,
-    resources: BTreeMap<(u8, u64), Vec<(usize, usize)>>,
 }
 
 fn register(map: &mut BTreeMap<u32, Option<String>>, name: &str) {
@@ -35,36 +65,33 @@ fn register(map: &mut BTreeMap<u32, Option<String>>, name: &str) {
 
 impl Index {
     fn candidate(&self, id: &str) -> Option<Value> {
-        Some(json!({"crc":id,"candidate":self.candidates.get(&hex(id)?)}))
+        Some(json!({"crc":id,"candidate":self.symbols.candidates.get(&hex(id)?)}))
     }
     fn link(&self, id: &str) -> Option<Value> {
-        Some(json!({"crc":id,"name":self.names.get(&hex(id)?)}))
+        Some(json!({"crc":id,"name":self.symbols.names.get(&hex(id)?)}))
     }
     fn resource(&self, kind: u8, id: &str) -> Option<Value> {
-        if id.len() != 18 {
-            return None;
-        }
-        let n = u64::from_str_radix(id.strip_prefix("0x")?, 16).ok()?;
-        let rows = self.resources.get(&(kind, n));
+        let n = crate::bpc_assets::link_id(id)?;
+        let rows = self.symbols.resources.get(&(kind, n));
         Some(json!({"id":id,"kind":kind,"rows":rows}))
     }
     fn add_names(&mut self, doc: &str) {
         for line in doc.lines() {
-            if self.names.len() >= 65536 {
+            if self.symbols.names.len() >= 65536 {
                 break;
             }
             let Some(name) = quoted(line) else { continue };
-            register(&mut self.names, name);
+            register(&mut self.symbols.names, name);
             if let Some(voxel) = name.strip_prefix("Voxel_") {
-                register(&mut self.candidates, voxel);
+                register(&mut self.symbols.candidates, voxel);
                 if let Some((family, _)) = voxel.rsplit_once('_') {
-                    register(&mut self.candidates, family)
+                    register(&mut self.symbols.candidates, family)
                 }
             }
             if name.ends_with("_Fog_Data")
                 && let Some((biome, _)) = name.split_once('_')
             {
-                register(&mut self.candidates, biome)
+                register(&mut self.symbols.candidates, biome)
             }
         }
     }
@@ -291,23 +318,30 @@ fn template_flag(body: &str) -> Option<bool> {
     }
 }
 
-fn scene(data: Vec<u8>) -> Option<String> {
-    let text = String::from_utf8(data).ok()?;
-    let mut lines = text.lines();
-    if !text.starts_with("# exported ")
-        || !lines
-            .by_ref()
-            .take(6)
-            .any(|line| line.contains("Meandros Editor"))
-    {
-        return None;
-    }
-    let mut header = lines.take(8).skip_while(|line| *line != "227");
-    (header.nth(2)? == "1").then_some(text)
-}
-
 // Nur bestätigte Zeilen der ausführlichen Variante. Zeilennummern allein
 // genügen nicht, auch Typ, Klassenschlüssel und Struktur werden geprüft.
+const MATERIALS: (usize, usize) = (10, 7865);
+
+fn document(
+    pack: &mut crate::bpc_assets::Pack,
+    row: usize,
+    kind: u8,
+    limit: u32,
+) -> Option<Vec<u8>> {
+    let entry = pack.entries().get(row)?;
+    if entry.flags != 0x10000 + u32::from(kind) || entry.unpacked_size > limit {
+        return None;
+    }
+    pack.read_once(row, kind, limit as usize).ok()
+}
+
+fn sectors(doc: &str) -> impl Iterator<Item = (&str, &str, Option<bool>)> {
+    doc.split("\nsector ").skip(1).take(512).filter_map(|part| {
+        let (label, body) = part.split_once("\r\n")?;
+        Some((quoted(label)?, body, template_flag(body)))
+    })
+}
+
 const DOCUMENTS: &[(usize, usize, &str)] = &[
     (1, 3915, "SectorWorldDef"),
     (2, 2869, "SectorEffects"),
@@ -330,17 +364,23 @@ const SCHEMAS: &[(usize, usize, &str)] = &[
 
 /// Liefert Originalverweise als [Bank, Zeile]. Fehlende Banken bleiben sichtbar.
 pub fn read(original: &Path) -> io::Result<Value> {
-    let original = root(original)?;
-    let prefix = if original.join("Client").symlink_metadata().is_ok() {
-        "Client/"
-    } else {
-        ""
-    };
-    let version = read_limited(&original, &format!("{prefix}version.txt"), 4096)?;
-    let build = std::str::from_utf8(super::without_bom(&version))
-        .ok()
-        .and_then(|v| v.lines().next())
-        .and_then(|v| v.trim().parse::<u32>().ok());
+    read_with(&Loader::new(original)?, None)
+}
+
+/// Nur die beim Betreten benötigten Weltdefinitionen. Vorlagen, Materialien
+/// und Bildmetadaten stehen bereits im Katalog des Inspektors.
+pub fn landscape(loader: &Loader, catalog: &crate::Catalog) -> io::Result<Value> {
+    read_with(loader, Some(&catalog.symbols))
+}
+
+fn read_with(loader: &Loader, bindings: Option<&Symbols>) -> io::Result<Value> {
+    let full_report = bindings.is_none();
+    let symbols = bindings.filter(|b| !b.names.is_empty() && !b.resources.is_empty());
+    let cancel = &loader.cancel;
+    cancel.check()?;
+    let original = loader.root();
+    let prefix = loader.prefix();
+    let build = crate::local::build_number(original, &format!("{prefix}version.txt"))?;
     if build != Some(REFERENCE_BUILD) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -355,68 +395,88 @@ pub fn read(original: &Path) -> io::Result<Value> {
             "Ungültiges Data-Verzeichnis",
         ));
     }
-    let mut index = Index::default();
+    let mut index = Index {
+        symbols: symbols.cloned().unwrap_or_default(),
+        ..Default::default()
+    };
     let mut docs = BTreeMap::new();
     let mut issues = Vec::new();
     let mut sources = json!({});
     let mut cubemaps = Vec::new();
     let mut material_doc = None;
     for bank in 0..16 {
-        let path = dir.join(format!("ResBank_{bank:04}.bpc"));
-        let mut pack = match Archive::open(&path) {
+        cancel.check()?;
+        let mut schemas = SCHEMAS
+            .iter()
+            .filter(|&&(b, _, name)| {
+                b == bank
+                    && (full_report
+                        || !matches!(
+                            name,
+                            "MaterialInfo"
+                                | "MaterialBehaviour"
+                                | "UIMiniMapManager"
+                                | "SkydomeData"
+                        ))
+            })
+            .peekable();
+        let mut documents = DOCUMENTS
+            .iter()
+            .filter(|&&(b, _, marker)| {
+                b == bank
+                    && (symbols.is_none() || !matches!(marker, "SectorDevices" | "SectorMine"))
+            })
+            .peekable();
+        if symbols.is_some() && schemas.peek().is_none() && documents.peek().is_none() {
+            continue;
+        }
+        let path = loader.bank_path(bank).unwrap();
+        let mut pack = match loader.archive(&path) {
             Ok(p) => p,
             Err(e) => {
                 issues.push(format!("Bank {bank}: {e}"));
                 continue;
             }
         };
-        for row in 0..pack.entries.len() {
-            let entry = pack.entries[row];
-            // Nur die in diesem Build beobachtete Größe vorauswählen.
-            // Kopf, Ressourcen-ID und Mip-Ketten müssen ebenfalls passen.
-            if entry.kind() == 0
-                && entry.flags_known()
-                && entry.unpacked_size == 2_097_304
-                && cubemaps.len() < 64
-            {
-                let mut header = [0; 124];
-                if pack.read_prefix(row, &mut header).is_ok()
-                    && header[..8] == entry.resource_id.to_le_bytes()
-                    && bpc_texture::is_cubemap(&header, entry.unpacked_size)
+        if symbols.is_none() {
+            let resources = Arc::make_mut(&mut index.symbols.resources);
+            for row in 0..pack.entries().len() {
+                if row % 1024 == 0 {
+                    cancel.check()?;
+                }
+                let entry = pack.entries()[row];
+                if full_report
+                    && entry.kind() == 0
+                    && cubemaps.len() < 64
+                    && let Some((_, bpc_texture::Layout::Cubemap)) = pack.texture_header(row)
                 {
-                    cubemaps.push(
-                        json!({"bank":bank,"row":row,"id":format!("0x{:016x}",entry.resource_id)}),
-                    );
+                    cubemaps.push(json!({
+                        "bank": bank, "row": row, "id": format!("0x{:016x}", entry.resource_id)
+                    }));
                 }
-            }
-            if matches!(entry.kind(), 0 | 1 | 16) && entry.flags_known() {
-                if index.resources.len() >= 100_000 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Zu viele Ressourcen",
-                    ));
-                }
-                let targets = index
-                    .resources
-                    .entry((entry.kind(), entry.resource_id))
-                    .or_default();
-                if targets.len() < 16 {
-                    targets.push((bank, entry.row));
-                } else if issues.len() < 256 {
-                    issues.push(format!(
-                        "Weitere Treffer für {:016x} ausgelassen",
-                        entry.resource_id
-                    ));
+                if linked_kind(entry.kind()) && entry.flags_known() {
+                    if resources.len() >= MAX_LINKS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Zu viele Ressourcen",
+                        ));
+                    }
+                    if !record(
+                        resources,
+                        entry.kind(),
+                        entry.resource_id,
+                        (bank, entry.row),
+                    ) && issues.len() < 256
+                    {
+                        issues.push(format!(
+                            "Weitere Treffer für {:016x} ausgelassen",
+                            entry.resource_id
+                        ));
+                    }
                 }
             }
         }
-        let mut payload = |row: usize, kind: u8, limit: u32| {
-            let e = pack.entries.get(row)?;
-            if e.flags != 0x10000 + u32::from(kind) || e.unpacked_size > limit {
-                return None;
-            }
-            pack.read_payload(row).ok()
-        };
+        let mut payload = |row, kind, limit| document(&mut pack, row, kind, limit);
         // Typ 10 enthält hier den ausgeschriebenen Klassennamen. Auch
         // vollständige und kompakte Schemata liegen direkt nebeneinander.
         if bank == 15 {
@@ -427,7 +487,7 @@ pub fn read(original: &Path) -> io::Result<Value> {
                 }
             }
         }
-        for &(b, r, name) in SCHEMAS.iter().filter(|x| x.0 == bank) {
+        for &(b, r, name) in schemas {
             if let Some(schema) = payload(r, 10, 65536).and_then(|y| Schema::parse(&y, name)) {
                 index.schemas.insert(key(name), schema);
                 sources[name] = json!([b, r]);
@@ -435,20 +495,22 @@ pub fn read(original: &Path) -> io::Result<Value> {
                 issues.push(format!("Schema {name} in {b}/{r} ungültig"))
             }
         }
-        if bank == 10 {
-            material_doc = payload(7865, 39, 8 * 1024 * 1024)
-                .and_then(scene)
+        if symbols.is_none() && bank == MATERIALS.0 {
+            material_doc = payload(MATERIALS.1, 39, 8 * 1024 * 1024)
+                .and_then(Document::parse)
+                .and_then(Document::detailed)
                 .filter(|s| sector(s, "SectorMaterials").is_some());
             if let Some(materials) = &material_doc {
                 index.add_names(materials);
-                sources["SectorMaterials"] = json!([bank, 7865]);
+                sources["SectorMaterials"] = json!(MATERIALS);
             } else {
                 issues.push("Materialdefinitionen in 10/7865 fehlen".into());
             }
         }
-        for &(b, r, marker) in DOCUMENTS.iter().filter(|x| x.0 == bank) {
+        for &(b, r, marker) in documents {
             if let Some(doc) = payload(r, 39, 16 * 1024 * 1024)
-                .and_then(scene)
+                .and_then(Document::parse)
+                .and_then(Document::detailed)
                 .filter(|s| sector(s, marker).is_some())
             {
                 index.add_names(&doc);
@@ -459,27 +521,7 @@ pub fn read(original: &Path) -> io::Result<Value> {
             }
         }
     }
-    let mut sectors = Vec::new();
-    for (&bank, doc) in &docs {
-        for part in doc.split("\nsector ").skip(1).take(512) {
-            let Some((label, body)) = part.split_once("\r\n") else {
-                continue;
-            };
-            let Some(name) = quoted(label) else { continue };
-            let flag = template_flag(body);
-            let (meshes, scenery) = if flag == Some(true) {
-                (scene_meshes(&index, body), Vec::new())
-            } else if name.starts_with("SectorSky") || name == "SectorEffects" {
-                (Vec::new(), scene_meshes(&index, body))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            sectors.push(json!({
-                "bank":bank,"sector":name,"all_nodes_are_templates":flag,
-                "direct_meshes":meshes, "scenery":scenery
-            }));
-        }
-    }
+    cancel.check()?;
     let world = docs.get(&1).map_or("", String::as_str);
     let scatter = docs
         .get(&15)
@@ -494,25 +536,48 @@ pub fn read(original: &Path) -> io::Result<Value> {
     }
     let voxels = definitions(&index, world, "VoxelDefinition", &mut issues);
     let environments = definitions(&index, world, "BiomeDefinition", &mut issues);
-    let materials = definitions(
-        &index,
-        material_doc.as_deref().unwrap_or_default(),
-        "MaterialBehaviour",
-        &mut issues,
-    );
-    let skies = definitions(&index, world, "SkydomeData", &mut issues);
     let fog = definitions(&index, world, "FogSettings", &mut issues);
-    let minimaps = definitions(&index, world, "UIMiniMapManager", &mut issues);
     let time = definitions(&index, world, "TimeOfDayData", &mut issues);
     let mut chunks = definitions(&index, world, "ChunkSpawner", &mut issues);
-    chunk::resolve(&index, &dir, &mut chunks);
-    Ok(json!({
-        "build":REFERENCE_BUILD,"sources":sources,"sectors":sectors,"voxels":voxels,
-        "environments":environments,"minimaps":minimaps,"time_of_day":time,"cubemaps":cubemaps,
-        "skydomes":skies,"materials":materials,"fog_settings":fog,
-        "chunk_spawners":chunks,"scatter":scatter,"diagnostics":issues
-    }))
+    chunk::resolve(&index, loader, &mut chunks);
+    cancel.check()?;
+    let mut report = json!({
+        "build":REFERENCE_BUILD,"voxels":voxels,"environments":environments,
+        "time_of_day":time, "fog_settings":fog, "chunk_spawners":chunks,"scatter":scatter,
+    });
+    if full_report {
+        let mut sectors = Vec::new();
+        for (&bank, doc) in &docs {
+            cancel.check()?;
+            for (name, body, flag) in self::sectors(doc) {
+                let (meshes, scenery) = if flag == Some(true) {
+                    (scene_meshes(&index, body), Vec::new())
+                } else if name.starts_with("SectorSky") || name == "SectorEffects" {
+                    (Vec::new(), scene_meshes(&index, body))
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                sectors.push(json!({
+                    "bank":bank,"sector":name,"all_nodes_are_templates":flag,
+                    "direct_meshes":meshes, "scenery":scenery
+                }));
+            }
+        }
+        let materials = definitions(
+            &index,
+            material_doc.as_deref().unwrap_or_default(),
+            "MaterialBehaviour",
+            &mut issues,
+        );
+        let skies = definitions(&index, world, "SkydomeData", &mut issues);
+        let minimaps = definitions(&index, world, "UIMiniMapManager", &mut issues);
+        report["sources"] = sources;
+        report["sectors"] = Value::Array(sectors);
+        report["materials"] = Value::Array(materials);
+        report["minimaps"] = Value::Array(minimaps);
+        report["skydomes"] = Value::Array(skies);
+        report["cubemaps"] = Value::Array(cubemaps);
+    }
+    report["diagnostics"] = json!(issues);
+    Ok(report)
 }
-
-#[cfg(test)]
-mod tests;

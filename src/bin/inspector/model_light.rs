@@ -34,7 +34,7 @@ impl Lighting {
     pub fn new(world: &Scene, daylight: Option<Daylight>) -> Self {
         let grade = daylight
             .as_ref()
-            .and_then(|d| world.textures.get(d.grade).copied());
+            .and_then(|d| world.gpu.textures.get(d.grade).copied());
         let depth = Shadows::new(&world.gl)
             .inspect(|shadows| {
                 shadows.render(0, MAPS[0], |program| {
@@ -256,7 +256,7 @@ impl Scene {
             {
                 gl.uniform_1_i32(cutout.as_ref(), (d.cutout && d.texture.is_some()) as i32);
                 if d.cutout {
-                    gl.bind_texture(glow::TEXTURE_2D, d.texture.map(|i| self.textures[i]));
+                    gl.bind_texture(glow::TEXTURE_2D, d.texture.map(|i| self.gpu.textures[i]));
                 }
                 self.draw_part(program, i, d, area);
             }

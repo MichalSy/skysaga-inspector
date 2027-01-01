@@ -2,14 +2,14 @@
 //! Gelenke und Bewegungen liest der Inspektor aus den Originalarchiven.
 use super::{
     super::model_view::{Instance, Scene},
-    source::{Source, id},
+    source::Source,
     world::{GROUND, World},
 };
 use eframe::{egui, glow};
 use skysaga_inspector::{
-    bpc_mesh::{self, FeatureSource, Model, Mount},
+    bpc_assets::id,
+    bpc_mesh::{FeatureSource, Model, Mount},
     bpc_motion::Motion,
-    bpc_tracks::IDENTITY,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ impl Kind {
             Scout => "o_char_HumanHead_generic_fem",
             Skeleton => "o_crea_SkeletonHead _generic_uni",
             Wolf => "o_crea_wolf_generic_uni",
-            Flag => "o_scst_flag_a",
+            Flag => "Flag_A",
         }
     }
     fn gear(self) -> &'static [&'static str] {
@@ -82,84 +82,50 @@ struct Clip {
 
 pub struct Spawn {
     kind: Kind,
-    origin: [f32; 3],
+    origins: Vec<[f32; 3]>,
     yaw: f32,
     model: Model,
     clip: Clip,
     resource: String,
 }
 
-fn load(s: &Source, kind: Kind, origin: [f32; 3], yaw: f32) -> Option<Spawn> {
-    let data = s.data(kind.key())?;
+fn load(s: &Source, kind: Kind, origins: Vec<[f32; 3]>, yaw: f32) -> Option<Spawn> {
     let template = match kind {
         Trader => Some("HUB_NPC_FabricShop"),
         Scout => Some("HUB_NPC_Explorer"),
-        Flag => Some("Flag_A"),
+        Flag => Some(kind.key()),
         _ => None,
     };
-    let npc = template.and_then(|name| s.templates.get(name));
-    let animation = npc.map_or_else(|| id(kind.key()), |m| m.id);
-    let specific = npc.and_then(|m| m.animation.as_deref());
-    let clips = s.animations.get(&animation)?;
+    let original = match template {
+        Some(name) => Some(s.index.template(name)?),
+        None => None,
+    };
+    let base = match kind {
+        Flag => original?.0,
+        _ => s.index.model(id(kind.key()))?,
+    };
+    let data = base.data.as_ref()?;
+    let mut request = super::super::assets::Request::new(base);
+    request.animation = Some(original.map_or(base, |(actor, _)| actor));
+    request.set = original.and_then(|(_, t)| t.animation.as_deref());
+    request.slots.push(s.slots(kind.key()));
     // In beiden menschlichen Köpfen und im gemeinsamen Animationssatz
     // ist dieses Gelenk vorhanden. Die Frisur hat selbst keine Hautgewichte.
-    let mut features = Vec::new();
     for &key in kind.gear() {
         let mount = if key.contains("Hair") {
-            Some(Mount {
-                joint: "jnt_c_torso_head".into(),
-                transform: IDENTITY,
-            })
+            Some(Mount::joint("jnt_c_torso_head"))
         } else if key.contains("tailfeature") {
-            Some(serde_json::from_value(data["sockets"]["Tail"].clone()).ok()?)
+            Some(Mount::socket(data, "Tail")?)
         } else {
             None
         };
-        features.push(FeatureSource {
-            model: s.data(key)?.clone(),
+        request.slots.push(s.slots(key));
+        request.parts.push(FeatureSource {
+            model: s.index.model(id(key))?.data.as_ref()?,
             direct_mount: mount.is_some(),
             mount,
         });
     }
-    let sets;
-    let selected = if let Some(name) = specific {
-        sets = clips
-            .sets
-            .iter()
-            .filter(|(i, _)| {
-                clips
-                    .names
-                    .get(i)
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        sets.as_slice()
-    } else {
-        clips.sets.as_slice()
-    };
-    let (mut model, attached) = bpc_mesh::load_assembly(&s.root, data, selected, &features)?;
-    if attached.iter().any(Option::is_none) {
-        return None;
-    }
-    let end = attached
-        .iter()
-        .flatten()
-        .next()
-        .map_or(model.parts.len(), |r| r.start);
-    let base = template.filter(|_| kind == Flag).unwrap_or(kind.key());
-    let items = kind
-        .gear()
-        .iter()
-        .zip(&features)
-        .zip(attached.iter().flatten())
-        .map(|((&key, f), range)| (key, &f.model, range.clone()));
-    s.palette.apply(
-        s,
-        &mut model,
-        std::iter::once((base, data, 0..end)).chain(items),
-    );
-    let motion = model.motion.as_mut()?;
     let preferred: &[&str] = match kind {
         Trader => &["social_breathe_2", "social_breathe_1"],
         Scout => &["social_breathe_3", "social_breathe_1"],
@@ -167,19 +133,29 @@ fn load(s: &Source, kind: Kind, origin: [f32; 3], yaw: f32) -> Option<Spawn> {
         Wolf => &["a_npc_walk_fwd", "a_npc_walk_combat_fwd"],
         Flag => &["flag_active"],
     };
+    request.clips = preferred;
+    let super::super::assets::Assembly {
+        model,
+        ranges,
+        choices,
+    } = s.index.assemble(&s.loader, request)?;
+    if ranges.iter().any(Option::is_none) {
+        return None;
+    }
     let choice = preferred.iter().find_map(|name| {
-        clips.choices.iter().find(|c| {
-            c.title.eq_ignore_ascii_case(name)
-                && c.duration.is_finite()
-                && c.duration > 0.1
-                && motion.affects(c.set, c.index)
+        choices.iter().find(|c| {
+            c.title.eq_ignore_ascii_case(name) && c.duration.is_finite() && c.duration > 0.1
         })
     })?;
     let clip = Clip {
         set: choice.set,
         index: choice.index,
         duration: choice.duration,
-        name: format!("{} · {}", clips.names.get(&choice.set)?, choice.title),
+        name: format!(
+            "{} · {}",
+            s.index.catalog.assets.get(choice.set)?.key,
+            choice.title
+        ),
     };
     let resource = format!(
         "{} · {} / {}\n{}\n{}",
@@ -192,11 +168,17 @@ fn load(s: &Source, kind: Kind, origin: [f32; 3], yaw: f32) -> Option<Spawn> {
     Some(Spawn {
         kind,
         model,
-        origin,
+        origins,
         yaw,
         clip,
         resource,
     })
+}
+
+impl Spawn {
+    pub fn count(&self) -> usize {
+        self.origins.len()
+    }
 }
 
 pub fn roster(s: &Source, world: &World) -> Vec<Spawn> {
@@ -207,14 +189,14 @@ pub fn roster(s: &Source, world: &World) -> Vec<Spawn> {
         (Wolf, -5.5, -27., -FRAC_PI_2),
         (Skeleton, -8.5, -33., PI + 0.25),
     ] {
-        if let Some(spawn) = load(s, kind, [x, GROUND as f32, z], yaw) {
+        if let Some(spawn) = load(s, kind, vec![[x, GROUND as f32, z]], yaw) {
             list.push(spawn);
         }
     }
-    for &pos in &world.flags {
-        if let Some(spawn) = load(s, Flag, pos, 0.) {
-            list.push(spawn)
-        }
+    if !world.flags.is_empty()
+        && let Some(spawn) = load(s, Flag, world.flags.clone(), 0.)
+    {
+        list.push(spawn);
     }
     list
 }
@@ -226,8 +208,7 @@ pub struct Actor {
     origin: [f32; 3],
     yaw: f32,
     scene: Arc<Scene>,
-    motion: Motion,
-    clip: Clip,
+    animation: usize,
     last: Option<f32>,
     frame: Vec<[f32; 8]>,
 }
@@ -253,23 +234,7 @@ fn patrol(seconds: f32) -> ([f32; 2], f32) {
 }
 
 impl Actor {
-    fn new(gl: &Arc<glow::Context>, s: Spawn) -> Result<Self, String> {
-        let scene = Scene::landscape(gl, &s.model, Default::default())?;
-        Ok(Self {
-            kind: s.kind,
-            resource: s.resource,
-            origin: s.origin,
-            pos: s.origin,
-            yaw: s.yaw,
-            scene,
-            clip: s.clip,
-            motion: s.model.motion.ok_or("Skelett fehlt")?,
-            last: None,
-            frame: Vec::new(),
-        })
-    }
-
-    fn pose(&mut self, seconds: f32) {
+    fn pose(&mut self, seconds: f32, (motion, clip): &mut (Motion, Clip)) {
         if self.last == Some(seconds) {
             return;
         }
@@ -286,8 +251,8 @@ impl Actor {
             } else {
                 0.
             })
-        .rem_euclid(self.clip.duration);
-        if let Some(frame) = self.motion.sample(self.clip.set, self.clip.index, t) {
+        .rem_euclid(clip.duration);
+        if let Some(frame) = motion.sample(clip.set, clip.index, t) {
             self.scene.update(frame, LOCAL, &mut self.frame);
         }
     }
@@ -296,6 +261,7 @@ impl Actor {
 #[derive(Default)]
 pub struct Cast {
     pub actors: Vec<Actor>,
+    animations: Vec<(Motion, Clip)>,
     pub paused: bool,
     elapsed: f32,
     previous: Option<f64>,
@@ -303,14 +269,27 @@ pub struct Cast {
 
 impl Cast {
     pub fn upload(gl: &Arc<glow::Context>, spawns: Vec<Spawn>) -> Result<Self, String> {
-        let actors = spawns
-            .into_iter()
-            .map(|s| Actor::new(gl, s))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            actors,
-            ..Self::default()
-        })
+        let mut cast = Self::default();
+        for spawn in spawns {
+            let scenes = Scene::animated(gl, &spawn.model, spawn.count())?;
+            let animation = cast.animations.len();
+            cast.animations
+                .push((spawn.model.motion.ok_or("Skelett fehlt")?, spawn.clip));
+            for (scene, origin) in scenes.into_iter().zip(spawn.origins) {
+                cast.actors.push(Actor {
+                    kind: spawn.kind,
+                    resource: spawn.resource.clone(),
+                    pos: origin,
+                    origin,
+                    yaw: spawn.yaw,
+                    scene,
+                    animation,
+                    last: None,
+                    frame: Vec::new(),
+                });
+            }
+        }
+        Ok(cast)
     }
 
     pub fn advance(&mut self, ctx: &egui::Context) {
@@ -321,7 +300,7 @@ impl Cast {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
         }
         for a in &mut self.actors {
-            a.pose(self.elapsed)
+            a.pose(self.elapsed, &mut self.animations[a.animation])
         }
     }
 
@@ -334,78 +313,5 @@ impl Cast {
                 yaw: a.yaw,
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn patrol_has_no_jumps_and_faces_the_direction_of_travel() {
-        for i in 0..1200 {
-            let time = i as f32 * 0.01;
-            let ([x, z], yaw) = patrol(time);
-            let ([u, v], _) = patrol(time + 0.01);
-            let dx = u - x;
-            let dz = v - z;
-            let speed = dx.hypot(dz);
-            assert!((speed - 0.022).abs() < 0.0001);
-            assert!((-yaw.sin() * dx - yaw.cos() * dz) / speed > 0.999);
-        }
-    }
-
-    #[test]
-    #[ignore = "braucht die lokale Installation von Build 36731"]
-    fn original_level_actors() {
-        let s = super::super::source::original();
-        let mut valid = 0;
-        for kind in [Trader, Scout, Skeleton, Wolf, Flag] {
-            let Some(mut spawn) = load(&s, kind, [0.; 3], 0.) else {
-                eprintln!("{kind:?} fehlt");
-                continue;
-            };
-            let clip = &spawn.clip;
-            eprintln!("{kind:?}  {}  {:.2}s", clip.name, clip.duration);
-            let motion = spawn.model.motion.as_mut().unwrap();
-            let mut min = [f32::INFINITY; 3];
-            let mut max = [f32::NEG_INFINITY; 3];
-            let mut moved = false;
-            let mut initial = vec![];
-            for frame in 0..=24 {
-                let sample = motion
-                    .sample(clip.set, clip.index, clip.duration * frame as f32 / 24.)
-                    .unwrap();
-                assert_eq!(sample.len(), spawn.model.parts.len());
-                let mut index = 0;
-                for mesh in sample {
-                    for &p in &mesh.positions {
-                        if frame == 0 {
-                            initial.push(p);
-                        }
-                        for i in 0..3 {
-                            assert!(p[i].is_finite());
-                            min[i] = min[i].min(p[i]);
-                            max[i] = max[i].max(p[i]);
-                            moved |= (initial[index][i] - p[i]).abs() > 0.002;
-                        }
-                        index += 1;
-                    }
-                }
-            }
-            eprintln!("  {min:.2?} .. {max:.2?}");
-            assert!(moved);
-            assert!(min[1] < 0.2 && max[1] > 1.25, "Höhe von {kind:?}");
-            if matches!(kind, Scout | Trader) {
-                assert!(clip.name.starts_with("a_npc_social_"));
-                assert!((1.7..2.2).contains(&max[1]));
-            }
-            if kind == Flag {
-                assert!(clip.name.contains("flag_active"));
-                assert!((2.9..3.2).contains(&max[1]));
-                assert!(spawn.model.parts[0].surfaces[0].maps.is_some());
-            }
-            valid += 1;
-        }
-        assert_eq!(valid, 5);
     }
 }

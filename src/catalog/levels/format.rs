@@ -1,15 +1,9 @@
 //! Meandros 227, ausführliche Variante. Die Längen zählen Tokens, keine Bytes.
-use crate::bpc_crc::crc32;
-use std::collections::BTreeMap;
+pub(super) use crate::bpc_assets::key;
 
-pub(super) fn key(name: &str) -> u32 {
-    crc32(name.to_ascii_lowercase().as_bytes(), 0)
-}
-
-pub(super) fn hex(s: &str) -> Option<u32> {
-    (s.len() == 10).then_some(())?;
-    u32::from_str_radix(s.strip_prefix("0x")?, 16).ok()
-}
+pub(super) use crate::catalog::meandros::{
+    Fields, Tokens, block, component, expect, hex, token, tokens,
+};
 
 pub(super) struct Schema {
     pub name: String,
@@ -74,98 +68,5 @@ impl Schema {
             version: word(60)?,
             fields,
         })
-    }
-}
-
-pub(super) type Tokens<'a> = &'a [&'a str];
-
-pub(super) fn token<'a>(input: &mut Tokens<'a>) -> Option<&'a str> {
-    let (head, tail) = input.split_first()?;
-    *input = tail;
-    Some(head)
-}
-
-pub(super) fn expect(input: &mut Tokens, value: &str) -> Option<()> {
-    (token(input)? == value).then_some(())
-}
-
-pub(super) fn block<'a>(input: &mut Tokens<'a>, header: usize) -> Option<Tokens<'a>> {
-    let n = token(input)?.parse::<usize>().ok()?.checked_add(header)?;
-    let (part, rest) = input.split_at_checked(n)?;
-    *input = rest;
-    Some(part)
-}
-
-pub(super) type Fields<'a> = BTreeMap<u32, Tokens<'a>>;
-
-pub(super) fn component<'a>(
-    input: &mut Tokens<'a>,
-    name: &str,
-    version: u32,
-) -> Option<Fields<'a>> {
-    expect(input, &format!("\"{name}\""))?;
-    expect(input, "1")?;
-    hex(token(input)?)?;
-    hex(token(input)?)?;
-    if hex(token(input)?)? != version {
-        return None;
-    }
-    let mut body = block(input, 0)?;
-    let mut result = BTreeMap::new();
-    while body.len() > 1 {
-        let mut field = block(&mut body, 1)?;
-        let hash = hex(token(&mut field)?)?;
-        if result.len() >= 128 || result.insert(hash, field).is_some() {
-            return None;
-        }
-    }
-    expect(&mut body, "-1")?;
-    Some(result)
-}
-
-pub(super) fn tokens(text: &str, limit: usize) -> Vec<&str> {
-    // Ein Komponentenname in Anführungszeichen darf Leerzeichen enthalten.
-    let separator = |c: char| c == '\0' || c.is_ascii_whitespace();
-    let mut rest = text;
-    let mut result = Vec::new();
-    for _ in 0..limit {
-        rest = rest.trim_start_matches(separator);
-        if rest.is_empty() {
-            break;
-        }
-        let n = if let Some(inner) = rest.strip_prefix('"') {
-            let Some(end) = inner.find('"') else { break };
-            end + 2
-        } else {
-            rest.find(separator).unwrap_or(rest.len())
-        };
-        if n > 512 {
-            break;
-        }
-        let (part, next) = rest.split_at(n);
-        result.push(part);
-        rest = next;
-    }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bounded_component() {
-        let text = "\"Test\" 1 0x00000000 0x00000001 0x00000002 4 1 0x00000003 42 -1";
-        let parse = |s: &str| {
-            component(&mut tokens(s, 40).as_slice(), "Test", 2).map(|a| a[&3][0].to_owned())
-        };
-        assert_eq!(parse(text).as_deref(), Some("42"));
-        for broken in [
-            text.replace(" 4 ", " 5 "),
-            text.replace(" 1 0x00000003", " 100 0x00000003"),
-            text.replace("-1", "1"),
-            text.replace(" 4 ", " 18446744073709551615 "),
-        ] {
-            assert!(parse(&broken).is_none())
-        }
     }
 }

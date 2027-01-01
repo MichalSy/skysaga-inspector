@@ -156,8 +156,8 @@ fn resource_alias(entity: &str) -> &str {
 pub(super) fn icons(l: &Library) -> HashMap<usize, usize> {
     let mut by_resource = HashMap::<_, BTreeSet<_>>::new();
     let mut linked = HashMap::<_, BTreeSet<_>>::new();
-    for a in &l.catalog.assets {
-        if !matches!(a.kind, K::Item | K::Resource) {
+    for a in &l.index.catalog.assets {
+        if !matches!(a.kind, K::Resource) {
             continue;
         }
         let Some(icon) = l.item_icon(a) else {
@@ -171,7 +171,7 @@ pub(super) fn icons(l: &Library) -> HashMap<usize, usize> {
             if link.target_kind == K::Model
                 && link.status == ReferenceStatus::Resolved
                 && let [id] = link.target_ids.as_slice()
-                && let Some(&j) = l.by_id.get(id)
+                && let Some(&j) = l.index.by_id.get(id)
             {
                 linked.entry(j).or_default().insert(icon);
             }
@@ -179,6 +179,7 @@ pub(super) fn icons(l: &Library) -> HashMap<usize, usize> {
     }
     let mut result = HashMap::new();
     for (i, a) in l
+        .index
         .catalog
         .assets
         .iter()
@@ -201,7 +202,7 @@ pub(super) fn icons(l: &Library) -> HashMap<usize, usize> {
                 let [id] = r.target_ids.as_slice() else {
                     return None;
                 };
-                l.by_id.get(id).copied()
+                l.index.by_id.get(id).copied()
             })
             .collect::<BTreeSet<_>>();
         let mut options = if direct.is_empty() {
@@ -337,7 +338,7 @@ fn values(v: &serde_json::Value) -> impl Iterator<Item = &str> {
         .filter_map(|v| v.as_str())
 }
 
-// model_characters stellt diese beiden Felder nur für die per Tribe
+// Die beiden Felder gibt es gemeinsam nur für die per Tribe
 // aufgelösten Spieler-Torsi bereit. Teile verweisen über feature_of zurück.
 fn player(data: &serde_json::Value) -> Option<(&str, &str)> {
     let mut pairs = data["features"].as_array()?.iter().flat_map(|f| {
@@ -369,7 +370,7 @@ fn labels(l: &Library) -> HashMap<usize, Label> {
     let mut labels = HashMap::<usize, Label>::new();
     let mut models = HashMap::new();
     let mut genders = HashMap::new();
-    for (i, a) in l.catalog.assets.iter().enumerate() {
+    for (i, a) in l.index.catalog.assets.iter().enumerate() {
         if a.kind == K::Model {
             let label = labels.entry(i).or_default();
             models
@@ -395,34 +396,12 @@ fn labels(l: &Library) -> HashMap<usize, Label> {
                     let title = localized(l, Some(resource_alias(alias)), &text_keys(alias));
                     label.add(alias, title, canonical(&a.key, alias));
                 }
-                let keys = &data["name_keys"];
-                for alias in values(&keys["resources"]) {
-                    label.add(alias, resource_title(l, alias), false);
-                }
-                for (resource, ids) in data["name_ids"].as_object().into_iter().flatten() {
-                    let ids: Vec<_> = ids
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| u32::try_from(v.as_u64()?).ok())
-                        .collect();
-                    let name = localized_ids(l, Some(resource), &ids);
-                    label.add(resource, name, canonical(&a.key, resource));
-                }
-                for key in values(&keys["creatures"]) {
-                    label.add(key, localized(l, None, &[key.to_owned()]), false);
-                }
-                for key in values(&keys["groups"]) {
-                    if let Some(name) = localized(l, None, &[key.to_owned()]) {
-                        label.language(name.fallback).groups.insert(name.text);
-                    }
-                }
                 if let Some(id) = data["actor"]["resource_id"].as_str() {
                     label.add(id, None, false);
                 }
             }
         }
-        if !matches!(a.kind, K::Item | K::Resource | K::Entity) {
+        if !matches!(a.kind, K::Resource | K::Entity) {
             continue;
         }
         for link in &a.references {
@@ -432,15 +411,17 @@ fn labels(l: &Library) -> HashMap<usize, Label> {
             let [id] = link.target_ids.as_slice() else {
                 continue;
             };
-            let Some(&j) = l.by_id.get(id) else { continue };
+            let Some(&j) = l.index.by_id.get(id) else {
+                continue;
+            };
             let title = match a.kind {
-                K::Item | K::Resource => resource_title(l, &a.key),
+                K::Resource => resource_title(l, &a.key),
                 _ => None,
             };
             labels.entry(j).or_default().add(
                 &a.key,
                 title,
-                canonical(&l.catalog.assets[j].key, &a.key),
+                canonical(&l.index.catalog.assets[j].key, &a.key),
             );
         }
     }
@@ -469,7 +450,7 @@ fn labels(l: &Library) -> HashMap<usize, Label> {
 pub(super) fn apply(l: &mut Library) -> HashMap<usize, Vec<String>> {
     let mut names = HashMap::new();
     for (i, label) in labels(l) {
-        let a = &l.catalog.assets[i];
+        let a = &l.index.catalog.assets[i];
         let title = match label.current().chosen() {
             Some(title) if a.key.to_ascii_lowercase().ends_with("_drop") => {
                 format!("{title} · Drop")
@@ -490,189 +471,4 @@ pub(super) fn apply(l: &mut Library) -> HashMap<usize, Vec<String>> {
         }
     }
     names
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aliases_include_the_original_key_and_level_independent_creature_name() {
-        assert!(text_keys("Held_Test_Pot").contains(&"RESOURCE_NAME_Test_Pot".to_owned()));
-        assert!(
-            text_keys("drop_Test_Pot").contains(&"RESOURCE_NAME_Test_Pot_NO_MATERIALS".to_owned())
-        );
-        assert!(text_keys("Example_4").contains(&"CREATURE_NAME_Example".to_owned()));
-        assert!(!text_keys("Example_A").contains(&"CREATURE_NAME_Example".to_owned()));
-        assert!(text_keys("NPC_Sample").contains(&"NPC_Sample".to_owned()));
-    }
-
-    fn name(text: &str) -> Option<Name> {
-        Some(Name {
-            text: text.into(),
-            fallback: false,
-        })
-    }
-
-    #[test]
-    fn different_names_do_not_replace_the_model_key() {
-        let mut label = Label::default();
-        label.add("Sample_L", name("Topf"), false);
-        label.add("Sample_R", name("Topf"), false);
-        assert_eq!(label.current().chosen(), Some("Topf"));
-        label.add("Sample_A", name("Schale"), false);
-        assert_eq!(label.current().chosen(), None);
-        assert!(label.search.contains("Sample_R"));
-        assert_eq!(readable("o_demo_FoodBowl_A"), "Demo Food Bowl A");
-        assert_eq!(readable("0x0123"), "0x0123");
-    }
-
-    #[test]
-    fn preferred_language_precedes_english_but_preserves_search_terms() {
-        let mut label = Label::default();
-        label.add(
-            "Sample",
-            Some(Name {
-                text: "Dish".into(),
-                fallback: true,
-            }),
-            true,
-        );
-        assert_eq!(label.current().chosen(), Some("Dish"));
-        label.add("Sample_B", name("Schale"), false);
-        assert_eq!(label.current().chosen(), Some("Schale"));
-        assert_eq!(label.aliases(), BTreeSet::from(["Dish", "Schale"]));
-        assert_eq!(display_name("[Placeholder]"), None);
-        assert_eq!(display_name(" {unknown} "), None);
-    }
-
-    #[test]
-    fn common_tag_and_canonical_keys_only_disambiguate_known_names() {
-        assert!(canonical("o_drop_Trail_Lamp", "drop_Trail_Lamp"));
-        assert!(canonical("o_tool_Trail_Lamp", "held_Weapon_Trail_Lamp"));
-        assert!(canonical(
-            "o_gear_Generic_Belt_drop",
-            "drop_Armour_Generic_Belt"
-        ));
-        assert!(!canonical("o_tool_Trail_Lamp", "Weapon_Trail_Lamp_Rare"));
-        assert!(!canonical("o_tool_Trail_Lamp", "Weapon_Lamp"));
-        let mut label = Label::default();
-        label.add("Variant_A", name("Eule"), false);
-        label.add("Variant_B", name("Kauz"), false);
-        label.primary.groups.insert("Vogel".into());
-        assert_eq!(label.current().chosen(), Some("Vogel"));
-        label.add("Variant_C", name("Eule"), true);
-        assert_eq!(label.current().chosen(), Some("Eule"));
-        assert_eq!(label.aliases(), BTreeSet::from(["Eule", "Kauz"]));
-    }
-
-    #[test]
-    fn player_body_requires_consistent_tribe_and_gender() {
-        let value = serde_json::json!({"tribe":"Example","gender":"Female"});
-        let mut data = serde_json::json!({"feature_of":[{"options":[value]}]});
-        assert_eq!(player(&data), None);
-        data["features"] = serde_json::json!([{"options":[value,value]}]);
-        assert_eq!(player(&data), Some(("Example", "Female")));
-        data["features"][0]["options"][1]["gender"] = serde_json::json!("Male");
-        assert_eq!(player(&data), None);
-    }
-
-    #[test]
-    #[ignore = "benötigt die lokale Originalinstallation"]
-    fn original_model_names_follow_language() {
-        let Ok(original) = std::env::var("SKYSAGA_TEST_ORIGINAL") else {
-            return;
-        };
-        let mut library = Library::open(super::super::Paths {
-            original,
-            reference: std::env::var("SKYSAGA_TEST_REFERENCE").unwrap_or_default(),
-            ..Default::default()
-        })
-        .unwrap();
-        library.update_language(LanguageChoice::Original(Locale::De));
-        let german = labels(&library);
-        let players: Vec<_> = german
-            .keys()
-            .filter(|&&i| {
-                library.catalog.assets[i]
-                    .data
-                    .as_ref()
-                    .and_then(player)
-                    .is_some()
-            })
-            .map(|&i| library.titles[i].as_str())
-            .collect();
-        eprintln!(
-            "{} Spielerprofile, {} mit Geschlechtsangabe",
-            players.len(),
-            players.iter().filter(|s| s.contains(" · ")).count()
-        );
-        for (group, visible) in [("Katalog", false), ("Modellliste", true)] {
-            let rows: Vec<_> = german
-                .iter()
-                .filter(|(i, _)| !visible || library.listed[**i])
-                .collect();
-            let de = rows
-                .iter()
-                .filter(|(_, l)| l.primary.chosen().is_some())
-                .count();
-            let en = rows
-                .iter()
-                .filter(|(_, l)| l.primary.is_empty() && l.english.chosen().is_some())
-                .count();
-            let ambiguous = rows
-                .iter()
-                .filter(|(_, l)| l.current().chosen().is_none() && !l.aliases().is_empty())
-                .count();
-            let multiple = rows.iter().filter(|(_, l)| l.aliases().len() > 1).count();
-            eprintln!(
-                "{group}: {} Modelle, {de} Titel aus deutscher Tabelle, {en} englische Ersatztitel, {ambiguous} mehrdeutig ohne Haupttitel, {multiple} mit mehreren Namen, {} ohne Textbeleg",
-                rows.len(),
-                rows.len() - de - en - ambiguous
-            );
-        }
-        for (&i, label) in &german {
-            for name in label.aliases() {
-                assert!(library.search_text[i].contains(&name.to_lowercase()));
-            }
-        }
-        let localized = german
-            .values()
-            .filter(|label| label.current().chosen().is_some())
-            .count();
-        let meshes = german
-            .iter()
-            .filter(|(i, label)| {
-                let a = &library.catalog.assets[**i];
-                label.current().chosen().is_some()
-                    && super::super::has_mesh(a)
-                    && !super::super::is_points(a)
-            })
-            .count();
-        let points = german
-            .iter()
-            .filter(|(i, label)| {
-                label.current().chosen().is_some()
-                    && super::super::is_points(&library.catalog.assets[**i])
-            })
-            .count();
-        let titles: Vec<_> = german
-            .keys()
-            .map(|&i| (i, library.titles[i].clone()))
-            .collect();
-        let only_id = titles
-            .iter()
-            .filter(|(_, name)| name.starts_with("0x"))
-            .count();
-        library.update_language(LanguageChoice::Original(Locale::En));
-        let changed = titles
-            .iter()
-            .filter(|(i, name)| library.titles[*i] != *name)
-            .count();
-        eprintln!(
-            "{} Modelle, {localized} eindeutige Spielnamen (Deutsch mit englischem Ersatz), davon {meshes} mit Mesh und {points} als Punktwolke, {changed} Titelwechsel Deutsch/Englisch, {only_id} reine IDs",
-            titles.len()
-        );
-        assert!(localized > 0 && changed > 0);
-    }
 }

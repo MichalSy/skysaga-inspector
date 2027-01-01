@@ -11,8 +11,10 @@ pub const MINT: C = C::from_rgb(102, 225, 189);
 pub const AMBER: C = C::from_rgb(249, 197, 119);
 
 pub fn theme(ctx: &egui::Context) {
-    let mut style = egui::Style::default();
-    style.visuals = egui::Visuals::dark();
+    let mut style = egui::Style {
+        visuals: egui::Visuals::dark(),
+        ..Default::default()
+    };
     style.visuals.panel_fill = BASE;
     style.visuals.window_fill = PANEL;
     style.visuals.extreme_bg_color = C::from_rgb(10, 18, 27);
@@ -36,25 +38,15 @@ pub fn theme(ctx: &egui::Context) {
 
 pub fn kind(k: K) -> (&'static str, &'static str, C) {
     match k {
-        K::Quest => ("Quest", "Q", MINT),
+        K::Quest => ("Questtext", "Q", MINT),
         K::Entity => ("Entität", "E", C::from_rgb(139, 187, 255)),
-        K::Item => ("Gegenstand", "G", AMBER),
         K::Resource => ("Ressource", "R", AMBER),
-        K::QuestVendor => ("Questgeber", "N", MINT),
-        K::Adventure => ("Abenteuer", "A", MINT),
-        K::LootTable => ("Beutetabelle", "B", AMBER),
-        K::LootList => ("Beuteliste", "B", AMBER),
-        K::RewardMail => ("Belohnungspost", "B", AMBER),
         K::Model => ("Modell", "M", C::from_rgb(142, 194, 255)),
         K::Animation => ("Animation", "A", C::from_rgb(169, 171, 250)),
-        K::UiStyle => ("UI-Stil", "U", C::from_rgb(234, 166, 228)),
         K::UiLayout => ("UI-Layout", "U", C::from_rgb(234, 166, 228)),
-        K::AudioBank => ("Soundbank", "B", C::from_rgb(117, 218, 179)),
-        K::AudioEvent => ("Soundereignis", "S", C::from_rgb(117, 218, 179)),
         K::StringTable => ("Original-Sprachtabelle", "T", MINT),
         K::TextEntry => ("Textschlüssel", "T", MINT),
         K::BpcTexture => ("Bild", "B", MINT),
-        K::Landmark => ("Schauplatz", "O", C::from_rgb(142, 194, 255)),
         K::File => ("Datei", "D", MUTED),
         K::Container => ("Container", "C", MUTED),
     }
@@ -63,8 +55,6 @@ pub fn kind(k: K) -> (&'static str, &'static str, C) {
 pub fn source(k: SourceKind) -> &'static str {
     match k {
         SourceKind::Original => "Originalinstallation",
-        SourceKind::ReferenceBundle => "Build-Referenz",
-        SourceKind::ReferenceDerived => "Serverableitung",
         SourceKind::LocalMedia => "Eigener Medienordner",
     }
 }
@@ -77,14 +67,10 @@ pub fn reference_label(r: &Reference) -> &'static str {
         return "Hauptmodell";
     }
     match r.pointer.rsplit('/').next().unwrap_or("") {
-        "Next" | "NextChallengeInChain" => "Nächster Questschritt",
-        "ChallengeToDisplayAwardsFrom" => "Belohnungen übernehmen von",
-        "ChallengeToResetTo" => "Rücksetzpunkt",
-        "LootTable" | "LootList" | "MailReward" => "Belohnung / Beute",
-        "HandInToNpc" | "NPC" => "Quest-NPC",
-        "BelongsToLandmark" | "Landmark" => "Schauplatz",
-        "EntityBlueprint" => "Entitätsvorlage",
-        "Resource" => "Gegenstand / Ressource",
+        "m_heldProp" => "In der Hand",
+        "m_placedProp" => "Platziert",
+        "m_pickupProp" => "Aufsammelbar",
+        "m_renderableNodeMale" | "m_renderableNodeFemale" => "Körperteil",
         "icon" => "Icon",
         "model_icon" => "Modell-Icon",
         "creature_set_icon" => "Symbol der Kreaturengruppe",

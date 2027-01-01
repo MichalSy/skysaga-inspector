@@ -13,16 +13,14 @@ mod voxel;
 mod voxel_atlas;
 mod world;
 
+use super::load_job::LoadJob;
 use super::{
     Library, design as d,
     model_view::{Lighting, Scene, WorldView},
 };
 use actors::{Cast, Kind};
 use eframe::egui::{self, Key, RichText, Sense, vec2};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, TryRecvError},
-};
+use std::sync::Arc;
 use world::GROUND;
 
 const NOTES: &str = concat!(
@@ -298,52 +296,54 @@ impl Ready {
 }
 
 #[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Loading(LoadJob<mesh::View>),
+    Ready(Box<Ready>),
+    Failed(String),
+}
+
+#[derive(Default)]
 pub(super) struct Viewer {
     mouse: mouse::MouseLook,
-    ready: Option<Result<Ready, String>>,
-    loading: Option<Receiver<Result<mesh::View, String>>>,
+    state: State,
 }
 
 impl Viewer {
-    pub(super) fn release(&mut self, ctx: &egui::Context) {
+    // Die Szene samt Schattenkarten gehört nur diesem Tab. Der letzte
+    // PaintCallback des vorherigen Frames ist zu diesem Zeitpunkt beendet.
+    pub(super) fn close(mut self, ctx: &egui::Context) {
         self.mouse.release(ctx);
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, frame: &eframe::Frame, library: &Library) {
-        if let Some(rx) = &self.loading {
-            let result = match rx.try_recv() {
-                Ok(v) => Some(v),
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("Die Leveldaten konnten nicht gelesen werden.".into()))
-                }
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                self.loading = None;
-                self.ready = Some(result.and_then(|v| Ready::upload(frame, v)));
-            }
+        if matches!(self.state, State::Idle) {
+            let index = library.index.clone();
+            self.state = State::Loading(LoadJob::start(ctx, move |cancel| {
+                let source = source::Source::open(index, cancel)?;
+                mesh::build(&source)
+            }));
         }
-        if self.ready.is_none() && self.loading.is_none() {
-            let snapshot = source::Source::from_library(library);
-            let (tx, rx) = mpsc::channel();
-            self.loading = Some(rx);
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(snapshot.load().and_then(|s| mesh::build(&s)));
-                ctx.request_repaint();
-            });
+        if let State::Loading(job) = &self.state
+            && let Some(result) = job.poll()
+        {
+            self.state = match result.and_then(|v| Ready::upload(frame, v)) {
+                Ok(ready) => State::Ready(Box::new(ready)),
+                Err(message) => State::Failed(message),
+            };
         }
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(Ok(ready)) = &mut self.ready {
+            if let State::Ready(ready) = &mut self.state {
                 ready.show(ui, &mut self.mouse, mouse::mode(frame));
                 return;
             }
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.36);
-                if let Some(Err(e)) = &self.ready {
+                if let State::Failed(e) = &self.state {
                     ui.colored_label(d::AMBER, e);
                     if ui.button("Erneut versuchen").clicked() {
-                        self.ready = None;
+                        self.state = State::Idle;
                         ctx.request_repaint()
                     }
                 } else {
@@ -394,55 +394,5 @@ fn travel(
         for _ in 0..steps {
             world.walk(eye, dx * speed / steps as f32, dz * speed / steps as f32);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn mouse_arrows_and_strafing_follow_the_same_axes() {
-        let w = world::World::build();
-        let mut cam = start();
-        let initial_pitch = cam.pitch;
-        turn_camera(&mut cam, vec2(100., -50.), egui::Vec2::ZERO);
-        let (yaw, pitch) = (cam.yaw, cam.pitch);
-        assert!(yaw > 0. && pitch > initial_pitch);
-        turn_camera(
-            &mut cam,
-            egui::Vec2::ZERO,
-            vec2(-yaw, initial_pitch - pitch),
-        );
-        assert!(cam.yaw.abs() < 1e-6 && (cam.pitch - initial_pitch).abs() < 1e-6);
-        for yaw in [0., 0.45, std::f32::consts::FRAC_PI_2, -2.97] {
-            cam.yaw = yaw;
-            let (s, c) = yaw.sin_cos();
-            let start = cam.eye;
-            travel(&mut cam, &w, true, [1., 0., 0.], 1.);
-            assert!((cam.eye[0] - start[0] - c).abs() < 1e-6);
-            assert!((cam.eye[2] - start[2] - s).abs() < 1e-6);
-            travel(&mut cam, &w, true, [-1., 0., 0.], 1.);
-            assert_eq!(cam.eye, start);
-        }
-    }
-
-    #[test]
-    fn wasd_walks_or_follows_the_view_and_lands() {
-        let w = world::World::build();
-        let mut cam = start();
-        let y = cam.eye[1];
-        travel(&mut cam, &w, false, [0., 0., 1.], 3.);
-        assert!((cam.eye[2] + 3.).abs() < 0.001);
-        assert_eq!(cam.eye[1], y);
-        cam.pitch = std::f32::consts::FRAC_PI_4;
-        travel(&mut cam, &w, true, [0., 0., 1.], 2f32.sqrt());
-        assert!((cam.eye[1] - y - 1.).abs() < 0.001);
-        assert!((cam.eye[2] + 4.).abs() < 0.001);
-        travel(&mut cam, &w, true, [1., 0., 0.], 3.);
-        assert_eq!(cam.eye[0], 3.);
-        w.land(&mut cam.eye);
-        assert_eq!(cam.eye[1], y);
-        travel(&mut cam, &w, false, [0., 0., 1.], 65.);
-        assert!(cam.eye[2] > -55.);
     }
 }

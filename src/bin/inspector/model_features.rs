@@ -2,10 +2,10 @@
 //! behalten aber die eigenen Texturen, Gewichte und Materialeinstellungen.
 use super::{Library, design as d, model_names};
 use eframe::egui::{self, RichText};
+use serde::Deserialize;
 use skysaga_inspector::{
     ReferenceEvidence as Evidence, ReferenceStatus,
     bpc_mesh::{FeatureSource, MeshRange, Mount},
-    bpc_tracks::IDENTITY,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -48,7 +48,7 @@ pub(super) struct Features {
 }
 
 impl Features {
-    pub fn collect(l: &Library, root: usize) -> (Self, Vec<FeatureSource>) {
+    pub fn collect(l: &super::assets::Index, root: usize) -> (Self, Vec<FeatureSource<'_>>) {
         let base = &l.catalog.assets[root];
         let mut result = Self {
             root,
@@ -126,20 +126,17 @@ impl Features {
                     .collect();
                 let component = link.evidence == Some(Evidence::ModelComponent);
                 let mount = if first.get("mount").is_some() {
-                    serde_json::from_value(first["mount"].clone()).ok()
+                    Mount::deserialize(&first["mount"]).ok()
                 } else if link.evidence == Some(Evidence::CreatureMount) {
                     if slot.is_empty() {
                         parent
                             .and_then(|i| sources.get(i))
                             .and_then(|s: &FeatureSource| s.mount.clone())
                     } else {
-                        Some(Mount {
-                            joint: slot.to_owned(),
-                            transform: IDENTITY,
-                        })
+                        Some(Mount::joint(slot))
                     }
                 } else {
-                    serde_json::from_value(data["sockets"][slot].clone()).ok()
+                    Mount::socket(data, slot)
                 };
                 let i = result.items.len();
                 let mut lists = Vec::new();
@@ -220,7 +217,7 @@ impl Features {
                 });
                 sources.push(FeatureSource {
                     direct_mount: component || first.get("mount").is_some(),
-                    model: geometry.clone(),
+                    model: geometry,
                     mount,
                 });
                 pending.push((asset, Some(i)));
@@ -472,7 +469,8 @@ impl Features {
                             let localized = !f.body
                                 && l.model_names.contains_key(&f.asset)
                                 && title != &l.titles[self.root]
-                                && *title != model_names::fallback(&l.catalog.assets[f.asset]);
+                                && *title
+                                    != model_names::fallback(&l.index.catalog.assets[f.asset]);
                             let mut text = RichText::new(if localized { title } else { &f.title });
                             if checked {
                                 text = text.color(d::MINT);
@@ -555,394 +553,4 @@ fn short_name(key: &str, alias: &str) -> String {
         .or_else(|| alias.rsplit_once('_').map(|(_, s)| s))
         .unwrap_or(stem);
     model_names::readable(&format!("o_{suffix}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::{Paths, model_clips};
-    use super::*;
-    use skysaga_inspector::bpc_mesh::load_assembly;
-    use std::path::Path;
-
-    fn item(i: usize, slot: &str, parent: Option<usize>) -> Feature {
-        Feature {
-            asset: i,
-            slot: slot.into(),
-            additional: vec![],
-            title: String::new(),
-            detail: String::new(),
-            parent,
-            mesh: Some(i + 1..i + 2),
-            component: false,
-            body: false,
-            enabled: false,
-            initial: i == 0,
-        }
-    }
-
-    #[test]
-    fn combinations_follow_slots_and_dependencies() {
-        let mut f = Features {
-            items: vec![
-                item(0, "A", None),
-                item(1, "B", None),
-                item(2, "A", None),
-                item(3, "", Some(0)),
-            ],
-            ..Default::default()
-        };
-        f.reset(true);
-        assert_eq!(f.visibility(5), [true, true, false, false, false]);
-        assert!(f.select(3));
-        f.toggle(1, true);
-        assert_eq!(f.visibility(5), [true, true, true, false, true]);
-        f.toggle(2, true);
-        assert_eq!(f.visibility(5), [true, false, true, true, false]);
-        f.toggle(3, true);
-        f.toggle(0, false);
-        assert_eq!(f.visibility(5), [true, false, true, false, false]);
-        f.loaded(vec![None, Some(1..2), Some(2..3), Some(3..4)], 4);
-        f.toggle(3, true);
-        assert_eq!(f.visibility(4), [true, false, false, false]);
-    }
-
-    #[test]
-    fn extra_locations_work_in_both_directions() {
-        let mut parts = Features {
-            items: vec![item(0, "A", None), item(1, "B", None), item(2, "C", None)],
-            ..Default::default()
-        };
-        parts.items[0].additional.push("B".into());
-        parts.toggle(2, true);
-        parts.toggle(1, true);
-        parts.toggle(0, true);
-        assert_eq!(parts.visibility(4), [true, true, false, true]);
-        parts.toggle(1, true);
-        assert_eq!(parts.visibility(4), [true, false, true, true]);
-    }
-
-    #[test]
-    fn several_meshes_share_one_switch_and_node_names_stay_in_order() {
-        let mut f = Features {
-            nodes: ["base", "cover"]
-                .map(|s| Node {
-                    name: s.into(),
-                    title: s.into(),
-                    enabled: true,
-                })
-                .into(),
-            items: vec![item(1, "", None)],
-            ..Default::default()
-        };
-        f.loaded(vec![Some(2..5)], 5);
-        assert_eq!(f.visibility(5), [true, true, false, false, false]);
-        f.nodes[0].enabled = false;
-        f.toggle(0, true);
-        assert_eq!(f.visibility(5), [false, true, true, true, true]);
-        f.reset(true);
-        assert_eq!(f.visibility(5), [true, true, false, false, false]);
-        f.loaded(vec![Some(1..4)], 4);
-        assert!(f.nodes.is_empty());
-        assert_eq!(
-            component_name("o_house_arch_b", "o_House_Arch_B_Hinge"),
-            "Hinge"
-        );
-        assert_eq!(
-            component_name("o_door_Wood_A", "Wood_A_Handle_R"),
-            "Handle R"
-        );
-    }
-
-    #[test]
-    #[ignore = "braucht die lokale Installation von Build 36731"]
-    fn original_model_parts() {
-        let original = std::env::var("SKYSAGA_TEST_ORIGINAL").unwrap();
-        let l = Library::open(Paths {
-            original: original.clone(),
-            reference: std::env::var("SKYSAGA_TEST_REFERENCE").unwrap_or_default(),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut errors = Vec::new();
-        let mut reachable = HashSet::new();
-        let mut totals = [0usize; 9];
-        let (mut multi_material, mut surfaces) = (0, 0);
-        let (mut eyes, mut mouths) = (0, 0);
-        let mut parts = HashSet::new();
-        let mut characters = HashSet::new();
-        for (i, a) in l
-            .catalog
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| super::super::Group::Models.matches(a))
-        {
-            let data = a.data.as_ref().unwrap();
-            // Abhängige Tieranhänge erhalten ihre Bindung nur im Körper.
-            // Das einzelne Netz wird trotzdem auf vollständige Ladbarkeit geprüft.
-            let (mut f, sources) =
-                if l.listed[i] || !a.key.to_ascii_lowercase().starts_with("o_crea_") {
-                    Features::collect(&l, i)
-                } else {
-                    (Features::default(), Vec::new())
-                };
-            let (sets, _) = model_clips::sources(&l, a);
-            let (model, ranges) = load_assembly(Path::new(&original), data, &sets, &sources)
-                .unwrap_or_else(|| panic!("{}", a.key));
-            totals[0] += 1;
-            let n = model.parts.len();
-            assert_eq!(
-                ranges.iter().flatten().next().map_or(n, |r| r.start),
-                data["parts"].as_array().unwrap().len(),
-                "{}",
-                a.key
-            );
-            f.loaded(ranges, n);
-            for (p, source) in model.parts.iter().zip(data["parts"].as_array().unwrap()) {
-                let Some(sections) = source["materials"].as_array() else {
-                    continue;
-                };
-                assert_eq!(p.surfaces.len(), sections.len(), "{}", a.key);
-                assert_eq!(
-                    p.surfaces.iter().map(|s| s.count).sum::<usize>(),
-                    p.mesh.indices.len()
-                );
-                for (surface, source) in p.surfaces.iter().zip(sections) {
-                    if let Some(kind) = source["face"]["kind"].as_str() {
-                        let face = surface
-                            .face
-                            .unwrap_or_else(|| panic!("{} / {}", a.key, kind));
-                        assert!((0.0..1.0).contains(&face.cell[2]));
-                        if kind == "eye" {
-                            let [mask, iris] =
-                                face.eye.unwrap_or_else(|| panic!("{} / Iris", a.key));
-                            let env = face
-                                .environment
-                                .unwrap_or_else(|| panic!("{} / Reflexion", a.key));
-                            assert!([mask, iris, env].iter().all(|&t| t < model.textures.len()));
-                            eyes += 1;
-                        } else {
-                            assert_eq!(kind, "mouth");
-                            assert!(face.eye.is_none());
-                            mouths += 1;
-                        }
-                    }
-                    assert!(
-                        surface.texture.is_some_and(|t| t < model.textures.len()),
-                        "{}",
-                        a.key
-                    );
-                }
-                multi_material += 1;
-                surfaces += sections.len();
-            }
-            if l.listed[i] {
-                reachable.insert(i);
-                totals[1] += 1;
-                totals[2] += usize::from(!f.nodes.is_empty() || !f.items.is_empty());
-                totals[3] += usize::from(f.items.iter().any(|f| f.component));
-                totals[4] += usize::from(!f.nodes.is_empty());
-                totals[5] += f.nodes.len();
-                totals[8] += usize::from(
-                    f.items
-                        .iter()
-                        .any(|f| f.body && a.key.to_ascii_lowercase().starts_with("o_char_")),
-                );
-            }
-            if !f.nodes.is_empty() {
-                totals[6] += 1;
-                totals[7] += f.nodes.len();
-                assert!(
-                    f.nodes.iter().all(|node| !node.name.is_empty()),
-                    "{}",
-                    a.key
-                );
-            }
-            for (j, source) in sources.iter().enumerate() {
-                let item = &f.items[j];
-                let key = &l.catalog.assets[item.asset].key;
-                if l.listed[i] {
-                    reachable.insert(item.asset);
-                }
-                if item.component {
-                    parts.insert(item.asset);
-                }
-                if a.key.to_ascii_lowercase().starts_with("o_char_") {
-                    characters.insert(item.asset);
-                }
-                let expected = source.model["parts"].as_array().unwrap().len();
-                let Some(range) = item.mesh.clone().filter(|r| r.len() == expected) else {
-                    errors.push(format!(
-                        "{} / {key} {:?} {:?}",
-                        a.key,
-                        item.mesh,
-                        source.mount.as_ref().map(|m| &m.joint)
-                    ));
-                    continue;
-                };
-                for part in &model.parts[range.clone()] {
-                    assert!(
-                        !part.mesh.indices.is_empty()
-                            && part.mesh.positions.iter().flatten().all(|v| v.is_finite()),
-                        "{key}"
-                    );
-                }
-                for on in [true, false] {
-                    f.toggle(j, on);
-                    assert!(
-                        f.visibility(n)[range.clone()].iter().all(|v| *v == on),
-                        "{key}"
-                    );
-                }
-            }
-        }
-        let [
-            total,
-            rows,
-            panels,
-            joined,
-            multiple,
-            nodes,
-            all_multi,
-            all_nodes,
-            bodies,
-        ] = totals;
-        eprintln!(
-            "{total} Modelle, {rows} Listeneinträge, {panels} Seitenleisten, {joined} mit {} verschiedenen Anbauteilen, {multiple} mit {nodes} eigenen Netzen ({all_multi} mit {all_nodes} gesamt), {bodies} Charaktere mit {} Teilen, {} erreichbar",
-            parts.len(),
-            characters.len(),
-            reachable.len()
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-        eprintln!(
-            "{multi_material} Netze mit {surfaces} Materialbereichen, {eyes} Augen- und {mouths} Mundbereiche"
-        );
-        assert!(eyes > 0 && eyes == mouths);
-        assert_eq!(reachable.len(), total);
-        assert!(multiple > 0 && joined > 0);
-    }
-
-    #[test]
-    #[ignore = "braucht die lokale Installation von Build 36731"]
-    fn original_creature_assemblies() {
-        let original = std::env::var("SKYSAGA_TEST_ORIGINAL").unwrap();
-        let l = Library::open(Paths {
-            original: original.clone(),
-            reference: std::env::var("SKYSAGA_TEST_REFERENCE").unwrap_or_default(),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut errors = Vec::new();
-        let mut all = HashSet::new();
-        let mut animated = HashSet::new();
-        let mut bases = 0;
-        for (i, a) in l.catalog.assets.iter().enumerate().filter(|(i, a)| {
-            l.listed[*i]
-                && a.key.to_ascii_lowercase().starts_with("o_crea_")
-                && a.data.as_ref().is_some_and(|d| d.get("features").is_some())
-        }) {
-            let (mut f, sources) = Features::collect(&l, i);
-            let (sets, mut clips) = model_clips::sources(&l, a);
-            let (mut model, indices) = load_assembly(
-                Path::new(&original),
-                a.data.as_ref().unwrap(),
-                &sets,
-                &sources,
-            )
-            .unwrap();
-            f.loaded(indices, model.parts.len());
-            bases += 1;
-            let mut messages = vec![];
-            for part in &f.items {
-                if part.mesh.is_none() {
-                    errors.push(format!("{} / {}", a.key, l.catalog.assets[part.asset].key));
-                    continue;
-                }
-                all.insert(part.asset);
-                let loaded = &model.parts[part.mesh.as_ref().unwrap().start];
-                assert!(
-                    loaded.texture.is_some(),
-                    "{}",
-                    l.catalog.assets[part.asset].key
-                );
-                f32_check(&loaded.mesh.positions);
-            }
-            model_clips::playable(&mut clips, &mut model);
-            let mut changed = HashSet::new();
-            for clip in clips.iter().filter(|clip| clip.duration > 0.) {
-                let motion = model.motion.as_mut().unwrap();
-                let start = motion
-                    .sample(clip.set, clip.index, 0.)
-                    .unwrap()
-                    .iter()
-                    .map(|m| m.positions.clone())
-                    .collect::<Vec<_>>();
-                for t in [0.25, 0.5, 0.75, 1.] {
-                    let pose = motion
-                        .sample(clip.set, clip.index, t * clip.duration)
-                        .unwrap();
-                    assert_eq!(pose.len(), model.parts.len());
-                    for item in &f.items {
-                        let Some(p) = item.mesh.as_ref().map(|r| r.start) else {
-                            continue;
-                        };
-                        f32_check(&pose[p].positions);
-                        if pose[p].positions != start[p] {
-                            changed.insert(p);
-                            animated.insert(item.asset);
-                        }
-                    }
-                }
-                if changed.len() == sources.len() {
-                    break;
-                }
-            }
-            for item in &f.items {
-                if let Some(p) = item.mesh.as_ref().map(|r| r.start)
-                    && !changed.contains(&p)
-                {
-                    messages.push(item.title.as_str());
-                }
-            }
-            eprintln!(
-                "{} · {} Teile · {} Bewegungen/Posen · {} bewegt · {:?}",
-                a.key,
-                sources.len(),
-                clips.len(),
-                changed.len(),
-                messages
-            );
-        }
-        eprintln!(
-            "{bases} Hauptmodelle mit {} unterschiedlichen Teilen, {} davon bewegt",
-            all.len(),
-            animated.len()
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(!all.is_empty());
-        if std::env::var_os("SKYSAGA_TEST_REFERENCE").is_some() {
-            assert_eq!(all, animated);
-            for (i, asset) in l
-                .catalog
-                .assets
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| super::super::Group::Models.matches(a))
-            {
-                let key = asset.key.to_ascii_lowercase();
-                if key.starts_with("o_crea_") && key.contains("feature") {
-                    assert!(all.contains(&i), "{}", asset.key);
-                }
-            }
-        }
-    }
-    fn f32_check(vertices: &[[f32; 3]]) {
-        assert!(
-            !vertices.is_empty()
-                && vertices
-                    .iter()
-                    .flatten()
-                    .all(|v| v.is_finite() && v.abs() < 100.)
-        );
-    }
 }

@@ -8,10 +8,9 @@
 
 ```sh
 cargo run --locked -- bpc-levels "game-data/SkySaga Alpha V10 b36731" > target/levels.json
-SKYSAGA_TEST_ORIGINAL="game-data/SkySaga Alpha V10 b36731" cargo test --locked --test original_levels -- --ignored --nocapture
 ```
 
-Der [Rust-Leser](../src/catalog/levels/mod.rs) akzeptiert auch den Ordner `Client`. Er prüft die erste Zeile von `Client/version.txt`, öffnet die 16 Indizes und liest ausgewählte Schemata, Sektoren und Materialien der Typen 10, 39 und 16. Bei möglichen Panoramen prüft er den Texturkopf von Typ 0. Er arbeitet ohne Referenzordner und verändert den normalen Katalogstart nicht. Der [optionale Test](../tests/original_levels.rs) dekodiert zusätzlich die verknüpften Oberflächen, Icons, Panoramen, Himmelstexturen und Farbtabellen. Die JSON-Ausgabe mit Originaldaten bleibt lokal.
+Der [Rust-Leser](../src/catalog/levels/mod.rs) akzeptiert auch den Ordner `Client`. Er prüft die erste Zeile von `Client/version.txt`, öffnet die 16 Indizes und liest ausgewählte Schemata, Sektoren und Materialien der Typen 10, 39 und 16. Bei möglichen Panoramen prüft er den Texturkopf von Typ 0. Die JSON-Ausgabe mit Originaldaten bleibt lokal.
 
 Für eine einzelne Frage genügt zum Beispiel diese Abfrage in Python. Sie zeigt die Regeln für Gras mit den nach Biomen getrennten Aktionen.
 
@@ -32,8 +31,8 @@ Alle folgenden Bankangaben beziehen sich auf `game-data/SkySaga Alpha V10 b36731
 
 ```sh
 SKYSAGA_SELECT=levels cargo run --release --locked --features desktop --bin skysaga-desktop -- "game-data/SkySaga Alpha V10 b36731"
-SKYSAGA_TEST_ORIGINAL="$PWD/game-data/SkySaga Alpha V10 b36731" cargo test --release --locked --features desktop --bin skysaga-desktop original_level -- --ignored
 ```
+Die Desktop-App teilt sich den Katalog und die geprüften Archivverzeichnisse mit der Modellansicht. Der Level Explorer nutzt dieselben Material-, Modell- und Animationsverweise. Die eigentliche Welt wird beim Öffnen geladen und beim Tabwechsel freigegeben.
 
 **Vorlage und Bauplan.** In `0001/3915` bei Byte 475169 verweist `m_teleporterCubemap` des Waldprofils auf `0001/352`. Die sechs Bilder zeigen die Umgebung aus einer festen Position. Sie liefern keine Tiefenwerte und keine Blöcke hinter den sichtbaren Flächen. Der [Bauplan](../src/bin/inspector/levels/world.rs) legt Gelände, Burg, Lager und Standorte von Hand fest. Für den Himmel verwendet die Vorschau Ausschnitte des Panoramas. Die Kamera bewegt sich in der aufgebauten Geometrie. Die [Bedienung](../README.md#level-explorer) umfasst Gehen, Fliegen und Sprünge zu einzelnen Figuren.
 
@@ -113,7 +112,7 @@ Lokal bestätigt in `0001/3915`. Der Leser wertet die ausführliche Variante aus
 | `ChunkSpawner` und `ChunkSpawner_LowQuality` | Schema `0001/8742` beschreibt Materialien, unter anderem für feste Blöcke, Wasser, Schatten und Grundgestein. Kein Seed oder Höhenalgorithmus in diesen beiden Komponenten. |
 | `SectorModelEditor` | Steuerungsnamen für Laden, Speichern, Rückgängig und Luftblöcke sowie `SpawnPoint` und Pfeilobjekte. Hinweise auf Editorwerkzeuge. Kein Beleg, dass der Editor im installierten Build benutzbar ist. |
 
-**Ein Voxel mit drei Oberflächen.** Bei Byte 687561 steht die Komponente von `Voxel_Grass_Green`. `m_simpleSurfaceColour` enthält die vier Werte 14, 106, 70, 255. `m_topColourMap` verweist auf `0000/3483`, `m_sideColourMap` auf `0000/2620` und `m_bottomColourMap` auf `0000/3452`. Das untere Bild ist zugleich die Oberseite von `Voxel_Dirt`. Bei 119 Einträgen gilt `m_useTopTexturesForAllSides`. Die übrigen 30 haben eigene seitliche und untere Verweise. Alle 149 verweisen über `m_icon` auf dieselbe ID. Als Vorschau eignen sich daher die tatsächlichen Flächentexturen. Der lokale Test hat die 151 verschiedenen referenzierten Farb- und Iconressourcen einschließlich ihrer Mip-Ketten dekodiert.
+**Ein Voxel mit drei Oberflächen.** Bei Byte 687561 steht die Komponente von `Voxel_Grass_Green`. `m_simpleSurfaceColour` enthält die vier Werte 14, 106, 70, 255. `m_topColourMap` verweist auf `0000/3483`, `m_sideColourMap` auf `0000/2620` und `m_bottomColourMap` auf `0000/3452`. Das untere Bild ist zugleich die Oberseite von `Voxel_Dirt`. Bei 119 Einträgen gilt `m_useTopTexturesForAllSides`. Die übrigen 30 haben eigene seitliche und untere Verweise. Alle 149 verweisen über `m_icon` auf dieselbe ID. Als Vorschau eignen sich daher die tatsächlichen Flächentexturen. Alle 151 verschiedenen Farb- und Iconressourcen ließen sich einschließlich ihrer Mip-Ketten dekodieren.
 
 **Eine Waldumgebung.** Bei Byte 475169 verweist der Eintrag mit `m_name = 0xa4447ece` auf `skydome_Forest_Default_Island_Day`, `clouds_Forest_Default_Island_Day`, `TOD_Forest_Default_Island_Day` und `Default_EnvEffectsData`. Das Tagesprofil enthält zehn Stützstellen. Der genaue Name hinter `m_name` bleibt offen.
 

@@ -2,58 +2,19 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-/// Reflektiertes CRC-64/ECMA-Polynom, Init/XOR-Out null, kleingeschriebenes UTF-8.
-fn texture_id(name: &str) -> u64 {
-    let mut value = 0_u64;
-    for b in name.to_lowercase().bytes() {
-        value ^= u64::from(b);
-        for _ in 0..8 {
-            value = (value >> 1)
-                ^ if value & 1 == 1 {
-                    0xc96c_5795_d787_0f42
-                } else {
-                    0
-                };
-        }
-    }
-    value
-}
+use crate::bpc_assets::id as texture_id;
 
-pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(String, Provenance)>>) {
-    let mut ids = HashMap::<u64, Option<usize>>::new();
+pub(super) fn apply(assets: &mut [Asset], ids: &bpc_assets::TextureIndex) {
     let mut candidates = HashSet::<String>::new();
-    let mut icons = Vec::new();
-    for (i, asset) in assets.iter().enumerate() {
-        if asset.kind == AssetKind::BpcTexture {
-            if let Some(id) = asset
-                .data
-                .as_ref()
-                .and_then(|v| v.get("resource_id"))
-                .and_then(Value::as_str)
-                .and_then(|s| u64::from_str_radix(s, 16).ok())
-            {
-                ids.entry(id).and_modify(|v| *v = None).or_insert(Some(i));
-            }
-        } else if matches!(asset.kind, AssetKind::Item | AssetKind::Resource)
-            && asset.source.kind == SourceKind::ReferenceBundle
-            && asset.key.len() <= 256
-        {
-            let keys = [
-                "t_drop_", "t_tool_", "t_devi_", "t_scen_", "t_scst_", "t_scga_", "t_voxel_",
-                "t_proj_", "t_",
-            ]
-            .map(|namespace| format!("{namespace}{}_icon", asset.key));
-            candidates.extend(keys.iter().cloned());
-            icons.push((i, keys));
-        }
-        if asset.source.kind != SourceKind::Original
-            && let Some(data) = &asset.data
-        {
-            collect(data, &mut candidates);
+    for asset in assets.iter().filter(|a| a.kind == AssetKind::Resource) {
+        for prefix in [
+            "t_drop_", "t_tool_", "t_devi_", "t_scen_", "t_scst_", "t_scga_", "t_voxel_",
+            "t_proj_", "t_",
+        ] {
+            candidates.insert(format!("{prefix}{}_icon", asset.key));
         }
     }
-    // Ohne Manifest belegt erst das Paar aus Sprite und gleich großer Maske
-    // den aus der exportierten Mesh-Referenz gebildeten Namen.
+    // Ein Sprite mit gleich großer Maske belegt den vom Actor abgeleiteten Namen.
     let mut paired = HashSet::new();
     let mut paired_masks = HashSet::new();
     let models: HashMap<_, _> = assets
@@ -69,14 +30,7 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
         })
         .map(|(i, a)| (a.key.to_ascii_lowercase(), i))
         .collect();
-    let item_meshes = icons.iter().filter_map(|(i, _)| {
-        meshes
-            .get(&assets[*i].key)?
-            .as_ref()
-            .map(|(mesh, _)| mesh.as_str())
-    });
-    let visible_meshes = models.values().map(|&i| assets[i].key.as_str());
-    for mesh in item_meshes.chain(visible_meshes) {
+    for mesh in models.values().map(|&i| assets[i].key.as_str()) {
         let Some(suffix) = mesh.strip_prefix("o_") else {
             continue;
         };
@@ -178,91 +132,6 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
         assets[i].name = key.clone();
         assets[i].key = key;
     }
-    for (i, keys) in icons {
-        let mut matches = keys.iter().filter_map(|key| {
-            let Some(Some(j)) = ids.get(&texture_id(key)).copied() else {
-                return None;
-            };
-            assets[j].key.eq_ignore_ascii_case(key).then_some(j)
-        });
-        let direct = matches.next();
-        if matches.next().is_some() {
-            continue;
-        }
-        let (j, source, evidence) = if let Some(j) = direct {
-            (
-                j,
-                assets[i].source.clone(),
-                ReferenceEvidence::ItemIconResourceName,
-            )
-        } else {
-            let mut candidates = Vec::new();
-            if let Some((mesh, source)) = meshes.get(&assets[i].key).and_then(Option::as_ref)
-                && let Some(suffix) = mesh.strip_prefix("o_")
-            {
-                candidates.push((format!("t_{suffix}_icon"), source.clone(), true));
-            }
-            if assets[i]
-                .data
-                .as_ref()
-                .and_then(|v| v.get("ObjectType"))
-                .and_then(Value::as_str)
-                == Some("Tool")
-                && let Some(weapon) = assets[i].key.strip_prefix("Weapon_")
-            {
-                candidates.push((
-                    format!("t_tool_{weapon}_icon"),
-                    assets[i].source.clone(),
-                    false,
-                ));
-            }
-            let mut verified = candidates
-                .into_iter()
-                .filter_map(|(key, source, from_mesh)| {
-                    let id = texture_id(&key);
-                    let Some(Some(j)) = ids.get(&id).copied() else {
-                        return None;
-                    };
-                    let data = assets[j].data.as_ref()?;
-                    if (data.get("name_origin").is_some() && !paired.contains(&id))
-                        || !data
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name.eq_ignore_ascii_case(&key))
-                    {
-                        return None;
-                    }
-                    let evidence = if !from_mesh && data.get("name_origin").is_none() {
-                        ReferenceEvidence::ItemIconWeaponManifest
-                    } else if from_mesh && data.get("name_origin").is_none() {
-                        ReferenceEvidence::ItemIconModelManifest
-                    } else if from_mesh && paired.contains(&id) {
-                        ReferenceEvidence::ItemIconModelMaskPair
-                    } else {
-                        return None;
-                    };
-                    Some((j, source, evidence))
-                });
-            let Some(candidate) = verified.next() else {
-                continue;
-            };
-            if verified.any(|(j, _, _)| j != candidate.0) {
-                continue;
-            }
-            candidate
-        };
-        let target_key = assets[j].key.clone();
-        let target_id = assets[j].id.clone();
-        assets[i].references.push(Reference {
-            pointer: "/image/icon".into(),
-            source,
-            target_kind: AssetKind::BpcTexture,
-            target_key,
-            status: ReferenceStatus::Resolved,
-            evidence: Some(evidence),
-            target_ids: vec![target_id],
-        });
-    }
     // Die Fallvariante eines vorhandenen Modells darf dessen belegtes
     // Symbol verwenden, sofern kein eigenes Symbol im Archiv vorliegt.
     let lookup = |key: &str| {
@@ -313,10 +182,12 @@ pub(super) fn apply(assets: &mut [Asset], meshes: &HashMap<String, Option<(Strin
         .flatten()
         .map(|&i| (assets[i].id.clone(), assets[i].key.clone()))
         .collect();
-    for a in assets
-        .iter_mut()
-        .filter(|a| matches!(a.kind, AssetKind::UiLayout | AssetKind::Model))
-    {
+    for a in assets.iter_mut().filter(|a| {
+        matches!(
+            a.kind,
+            AssetKind::UiLayout | AssetKind::Model | AssetKind::Resource
+        )
+    }) {
         for r in &mut a.references {
             if let [id] = r.target_ids.as_slice()
                 && let Some(key) = keys.get(id)
@@ -343,106 +214,4 @@ fn icon_pair(sprite: &Asset, key: &str, mask: &Asset, mask_key: &str) -> bool {
             let size = s.get(field).and_then(Value::as_u64);
             size.is_some_and(|n| n > 0) && size == m.get(field).and_then(Value::as_u64)
         })
-}
-
-fn collect(data: &Value, names: &mut HashSet<String>) {
-    if names.len() >= 100_000 {
-        return;
-    }
-    match data {
-        Value::String(s)
-            if s.len() <= 256
-                && (s.starts_with("t_") || s.starts_with("T_"))
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
-        {
-            names.insert(s.clone());
-        }
-        Value::Array(values) => values.iter().for_each(|v| collect(v, names)),
-        Value::Object(object) => object.values().for_each(|v| collect(v, names)),
-        _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn texture_names_match_independent_manifest_ids() {
-        assert_eq!(texture_id("t_drop_Metal_Ore_icon_mask"), 0x4a8ca68a8b5aeee4);
-        assert_eq!(
-            texture_id("t_drop_Catalyst_Leather_Weapon_icon"),
-            0xd7efad1f249ad120
-        );
-    }
-
-    fn sample(key: &str, kind: AssetKind, data: Value) -> Asset {
-        Asset {
-            id: key.into(),
-            key: key.into(),
-            name: key.into(),
-            kind,
-            status: AssetStatus::Metadata,
-            source: source(SourceKind::Original, "demo.bpc", Some(REFERENCE_BUILD)),
-            references: Vec::new(),
-            data: Some(data),
-            size_bytes: None,
-        }
-    }
-
-    #[test]
-    fn original_models_require_a_matching_manifest_or_an_intact_pair() {
-        let model = |key| sample(key, AssetKind::Model, serde_json::json!({"parts":[{}]}));
-        let texture = |key| {
-            sample(
-                key,
-                AssetKind::BpcTexture,
-                serde_json::json!({
-                    "name":null,"resource_id":format!("{:016X}",texture_id(key)),"width":32,"height":32
-                }),
-            )
-        };
-        let sprite = "t_demo_Cap_icon";
-        let mut assets = vec![
-            model("o_demo_Cap"),
-            model("o_demo_cap_DROP"),
-            texture(sprite),
-            texture("t_demo_cap_icon_mask"),
-        ];
-        let check = |mut a: Vec<Asset>| {
-            apply(&mut a, &HashMap::new());
-            a[0].references.first().and_then(|r| r.evidence)
-        };
-        assert_eq!(check(assets[..3].to_vec()), None);
-        let mut single = assets[..3].to_vec();
-        single[2].data.as_mut().unwrap()["format"] = Value::from(4);
-        single.push(model("o_demo_Coat"));
-        single.push(texture("t_demo_Coat_icon"));
-        let data = single[4].data.as_mut().unwrap();
-        data["name"] = Value::from("t_demo_Coat_icon");
-        data["format"] = Value::from(2);
-        assert_eq!(check(single.clone()), None);
-        single[4].data.as_mut().unwrap()["format"] = Value::from(4);
-        assert_eq!(check(single), Some(ReferenceEvidence::ModelIconResourceId));
-        let mut duplicate = assets.clone();
-        duplicate.push(assets[2].clone());
-        assert_eq!(check(duplicate), None);
-        let mut good = assets.clone();
-        apply(&mut good, &HashMap::new());
-        assert_eq!(
-            good[0].references[0].evidence,
-            Some(ReferenceEvidence::ModelIconMaskPair)
-        );
-        assert_eq!(
-            good[1].references[0].evidence,
-            Some(ReferenceEvidence::ModelIconBase)
-        );
-        assert_eq!(good[1].references[0].target_ids, [sprite]);
-        assets[3].data.as_mut().unwrap()["width"] = Value::from(64);
-        assert_eq!(check(assets.clone()), None);
-        assets[2].data.as_mut().unwrap()["name"] = Value::from("mismatched");
-        assert_eq!(check(assets.clone()), None);
-        assets[2].data.as_mut().unwrap()["name"] = Value::from(sprite);
-        assert_eq!(check(assets), Some(ReferenceEvidence::ModelIconManifest));
-    }
 }

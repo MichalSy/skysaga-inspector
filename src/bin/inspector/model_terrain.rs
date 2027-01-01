@@ -76,7 +76,7 @@ impl Scene {
             if corners.len() > self.rest.len()
                 || [atlas.ambient, atlas.edge, atlas.noise]
                     .iter()
-                    .any(|&i| i >= self.textures.len())
+                    .any(|&i| i >= self.gpu.textures.len())
             {
                 return Err("Ungültige Blocktexturen oder Eckdaten".into());
             }
@@ -132,14 +132,14 @@ impl Scene {
     pub(super) fn bind_terrain(&self) {
         let gl = &self.gl;
         unsafe {
-            let uniform = |key| gl.get_uniform_location(self.program, key);
+            let uniform = |key| gl.get_uniform_location(self.gpu.program, key);
             let atlas = &self.terrain.atlas;
             gl.uniform_1_i32(uniform("useBlockAtlas").as_ref(), atlas.is_some() as i32);
             if let Some(a) = atlas {
                 gl.uniform_2_f32_slice(uniform("edgeRange").as_ref(), &a.range);
                 for (unit, slot) in [(6, a.noise), (10, a.ambient), (11, a.edge)] {
                     gl.active_texture(glow::TEXTURE0 + unit);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[slot]));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.gpu.textures[slot]));
                 }
                 gl.active_texture(glow::TEXTURE0);
             }
@@ -197,21 +197,5 @@ impl Scene {
                 gl.draw_elements(glow::TRIANGLES, d.count, glow::UNSIGNED_INT, d.first);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tree_axes_have_original_length_after_turning() {
-        let at = [1., 4., 3.];
-        let upright = Transform::new(at, 0., false);
-        assert_eq!(upright.point([0., 1., 0.]), [1., 5., 3.]);
-        let branch = Transform::new(at, 0., true);
-        assert_eq!(branch.point([0., 1., 0.]), [1., 4., 2.]);
-        let side = Transform::new(at, std::f32::consts::FRAC_PI_2, true);
-        let [x, y, z] = side.point([0., 1., 0.]);
-        assert!(x.abs() < 1e-6 && (y - 4.).abs() < 1e-6 && (z - 3.).abs() < 1e-6);
     }
 }

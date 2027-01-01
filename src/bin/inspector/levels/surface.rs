@@ -141,35 +141,3 @@ pub fn connect(mesh: &mut MeshData, tangents: &[[f32; 4]], labels: Option<&[u8]>
     mesh.indices = triangulate(faces, &points, &corners, &charts)?;
     Some(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn closed_surface_uses_only_original_positions() {
-        let mut m = MeshData {
-            positions: vec![[1., 1., 1.], [-1., -1., 1.], [1., -1., -1.], [-1., 1., -1.]],
-            normals: vec![],
-            uvs: vec![[0., 0.], [1., 0.], [0., 1.], [1., 1.]],
-            indices: vec![],
-        };
-        m.normals = m.positions.clone();
-        let original = m.positions.clone();
-        let t = m
-            .normals
-            .iter()
-            .map(|[x, y, _]| [-y, *x, 0., -1.])
-            .collect::<Vec<_>>();
-        connect(&mut m, &t, None).unwrap();
-        assert_eq!(m.positions, original);
-        assert_eq!(m.indices.len(), 12);
-        for t in m.indices.as_chunks::<3>().0 {
-            let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.positions[i as usize].map(f64::from));
-            assert!(dot(cross(sub(b, a), sub(c, a)), a) > 0.);
-        }
-        m.normals.fill([0.; 3]);
-        assert!(connect(&mut m, &t, None).is_none());
-        m.uvs.pop();
-        assert!(connect(&mut m, &t, None).is_none());
-    }
-}

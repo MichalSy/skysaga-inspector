@@ -60,9 +60,9 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub(crate) fn new(actor: Vec<u8>) -> Self {
+    pub(crate) fn new(actor: Arc<[u8]>) -> Self {
         Self {
-            actor: actor.into(),
+            actor,
             features: vec![],
             sets: HashMap::new(),
             local: vec![],
@@ -81,11 +81,11 @@ impl Motion {
         );
     }
 
-    pub(crate) fn add_external(&mut self, id: usize, actor: Vec<u8>) {
+    pub(crate) fn add_external(&mut self, id: usize, actor: Arc<[u8]>) {
         self.sets.insert(
             id,
             Set {
-                payload: actor.into(),
+                payload: actor,
                 skin: None,
             },
         );

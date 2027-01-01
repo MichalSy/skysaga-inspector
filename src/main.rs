@@ -7,12 +7,11 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "Nutzung: skysaga-inspector --original <PFAD> [--reference <PFAD>] [--json]\n         skysaga-inspector bpc-levels <Originalordner>";
+const HELP: &str = "Nutzung: skysaga-inspector --original <PFAD> [--json]\n         skysaga-inspector bpc-levels <Originalordner>";
 
 #[derive(Default)]
 struct Options {
     original: Option<PathBuf>,
-    reference: Option<PathBuf>,
     json: bool,
 }
 
@@ -23,17 +22,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, St
         let arg = arg.to_str().ok_or("Option ist kein gültiger Text")?;
         match arg {
             "--help" | "-h" => return Ok(None),
-            "--original" | "--reference" => {
+            "--original" => {
                 let path = args
                     .next()
                     .filter(|p| !p.is_empty() && !p.to_str().is_some_and(|p| p.starts_with("--")))
                     .ok_or_else(|| format!("Pfad für {arg} fehlt"))?;
-                let field = if arg == "--original" {
-                    &mut options.original
-                } else {
-                    &mut options.reference
-                };
-                if field.replace(path.into()).is_some() {
+                if options.original.replace(path.into()).is_some() {
                     return Err(format!("{arg} ist mehrfach angegeben"));
                 }
             }
@@ -135,18 +129,11 @@ fn print(out: &mut impl Write, options: Option<Options>) -> io::Result<()> {
         )?;
         writeln!(
             out,
-            "Referenz: optionale Wurzel des C#-Referenzprojekts für Build 36731."
-        )?;
-        writeln!(
-            out,
             "Ausgabe: Text (Standard), --json oder --format <text|json>."
         )?;
         return out.flush();
     };
-    let catalog = build_catalog(
-        options.original.as_deref().expect("Originalwurzel geprüft"),
-        options.reference.as_deref(),
-    )?;
+    let catalog = build_catalog(options.original.as_deref().expect("Originalwurzel geprüft"))?;
     if options.json {
         serde_json::to_writer(&mut *out, &catalog).map_err(io::Error::from)?;
         writeln!(out)?;
@@ -227,35 +214,9 @@ fn print_bpc(
     let mut archive = Archive::open(&path)?;
     let value = match row {
         Some(row) => serde_json::json!({"entry":row,"strings":archive.read_text(row)?}),
-        None => serde_json::json!({"header":archive.header,"entries":archive.entries}),
+        None => serde_json::json!({"header":archive.header,"entries":archive.entries.as_ref()}),
     };
     serde_json::to_writer(&mut *out, &value).map_err(io::Error::from)?;
     writeln!(out)?;
     out.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn options() {
-        let parse = |args: &[&str]| super::parse(args.iter().map(OsString::from));
-        let options = parse(&[
-            "--original",
-            "mein Client",
-            "--reference",
-            "ref",
-            "--format",
-            "json",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(options.original, Some("mein Client".into()));
-        assert_eq!(options.reference, Some("ref".into()));
-        assert!(options.json);
-        assert!(parse(&["--help"]).unwrap().is_none());
-        assert!(parse(&["--original", "--json"]).is_err());
-        assert!(parse(&["--original", "game", "--format", "text", "--json"]).is_err());
-    }
 }

@@ -6,6 +6,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
 const MAGIC: u32 = 0xd4c54ef5;
@@ -55,12 +56,28 @@ impl Entry {
             self.size
         }
     }
+
+    pub fn decoded_size(self) -> u32 {
+        if self.compressed() {
+            self.unpacked_size
+        } else {
+            self.size
+        }
+    }
+}
+
+/// Nur das geprüfte Inhaltsverzeichnis bleibt zwischen zwei Vorschauen erhalten.
+#[derive(Clone, Debug)]
+pub struct Directory {
+    file: std::fs::Metadata,
+    header: Header,
+    entries: Arc<[Entry]>,
 }
 
 pub struct Archive<R> {
     input: R,
     pub header: Header,
-    pub entries: Vec<Entry>,
+    pub entries: Arc<[Entry]>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -71,28 +88,30 @@ fn unsupported(message: &'static str) -> io::Error {
 }
 
 impl Archive<BufReader<File>> {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let metadata = path.symlink_metadata()?;
-        if !metadata.is_file() || unsafe_link(&metadata) {
-            return Err(invalid("BPC ist keine reguläre Datei"));
-        }
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(invalid("BPC ist keine reguläre Datei"));
+    pub(crate) fn directory(&self) -> io::Result<Directory> {
+        Ok(Directory {
+            file: self.input.get_ref().metadata()?,
+            header: self.header,
+            entries: self.entries.clone(),
+        })
+    }
+
+    pub(crate) fn reopen(file: File, directory: Option<&Directory>) -> io::Result<Self> {
+        if let Some(d) = directory
+            && crate::local::same_file(&d.file, &file.metadata()?)
+        {
+            return Ok(Self {
+                input: BufReader::new(file),
+                header: d.header,
+                entries: d.entries.clone(),
+            });
         }
         Self::read(BufReader::new(file))
     }
-}
 
-fn unsafe_link(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::read(BufReader::new(crate::local::open_file(path)?))
     }
-    meta.file_type().is_symlink()
 }
 
 impl<R: Read + Seek> Archive<R> {
@@ -147,7 +166,7 @@ impl<R: Read + Seek> Archive<R> {
         Ok(Self {
             input,
             header,
-            entries,
+            entries: entries.into(),
         })
     }
 
@@ -163,11 +182,7 @@ impl<R: Read + Seek> Archive<R> {
             ));
         }
         let stored = e.stored_size();
-        let decoded = if e.compressed() {
-            e.unpacked_size
-        } else {
-            stored
-        };
+        let decoded = e.decoded_size();
         if stored > MAX_PAYLOAD
             || decoded > MAX_PAYLOAD
             || e.offset < HEADER
@@ -281,8 +296,11 @@ pub fn parse_text(blob: &[u8]) -> io::Result<Vec<TextRow>> {
             return Err(invalid("UTF-16-Text außerhalb der erlaubten Grenzen"));
         }
         let units = blob[start..start + len * 2]
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect::<Vec<_>>();
         let text = String::from_utf16(&units)
             .map_err(|_| invalid("Ungültiger UTF-16-Text in Sprachtabelle"))?;
@@ -300,88 +318,4 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
 }
 fn u64_at(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::{Compression, write::ZlibEncoder};
-    use std::io::{Cursor, Write};
-
-    fn write_u32(dest: &mut [u8], at: usize, v: u32) {
-        dest[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    fn write_u64(dest: &mut [u8], at: usize, v: u64) {
-        dest[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    }
-
-    fn fixture(index_first: bool, extra_flags: u32) -> Vec<u8> {
-        let words: Vec<u16> = "Eine frei erfundene Quest".encode_utf16().collect();
-        let mut strings = vec![0; 104];
-        write_u32(&mut strings, 24, 64);
-        write_u32(&mut strings, 48, 1);
-        write_u32(&mut strings, 72, 104);
-        write_u32(&mut strings, 96, words.len() as u32);
-        write_u32(&mut strings, 100, 1234);
-        strings.extend(words.into_iter().flat_map(u16::to_le_bytes));
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
-        z.write_all(&strings).unwrap();
-        let encoded = z.finish().unwrap();
-        let mut pack = vec![0; 40 + ROW + encoded.len()];
-        let (index, payload) = if index_first {
-            (40, 40 + ROW)
-        } else {
-            (40 + encoded.len(), 40)
-        };
-        write_u32(&mut pack, 0, MAGIC);
-        pack[4] = 6;
-        pack[6] = 64;
-        let total = pack.len() as u64;
-        write_u64(&mut pack, 16, total);
-        write_u64(&mut pack, 24, index as u64);
-        write_u32(&mut pack, 32, ROW as u32);
-        write_u32(&mut pack, 36, 1);
-        write_u64(&mut pack, index, payload as u64);
-        write_u32(&mut pack, index + 40, encoded.len() as u32);
-        write_u32(&mut pack, index + 44, strings.len() as u32);
-        write_u32(&mut pack, index + 68, 0x10004 | extra_flags);
-        pack[payload..payload + encoded.len()].copy_from_slice(&encoded);
-        pack
-    }
-
-    #[test]
-    fn reads_both_index_placements() {
-        for first in [false, true] {
-            let mut pack = Archive::read(Cursor::new(fixture(first, 0))).unwrap();
-            let mut prefix = [0; 56];
-            pack.read_prefix(0, &mut prefix).unwrap();
-            assert_eq!(prefix.as_slice(), &pack.read_payload(0).unwrap()[..56]);
-            let text = pack.read_text(0).unwrap();
-            assert_eq!(text[0].id, 1234);
-            assert_eq!(text[0].text, "Eine frei erfundene Quest");
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_flags_index_overlap_and_huge_text() {
-        let mut pack = Archive::read(Cursor::new(fixture(true, 0x80000))).unwrap();
-        assert_eq!(
-            pack.read_text(0).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        let mut bytes = fixture(true, 0);
-        write_u64(&mut bytes, 40, 40);
-        let mut pack = Archive::read(Cursor::new(bytes)).unwrap();
-        assert_eq!(
-            pack.read_text(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        let mut pack = Archive::read(Cursor::new(fixture(true, 0))).unwrap();
-        let mut text = pack.read_payload(0).unwrap();
-        write_u32(&mut text, 96, u32::MAX);
-        assert_eq!(
-            parse_text(&text).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
 }

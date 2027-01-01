@@ -16,19 +16,7 @@ fn known_keys(catalog: &Catalog, locales: &OriginalLocales) -> BTreeMap<u32, BTr
         }
     };
     for asset in &catalog.assets {
-        if asset.kind == AssetKind::Quest {
-            if let Some(data) = &asset.data {
-                for field in ["Name", "Description", "Lore"] {
-                    if let Some(key) = data
-                        .get("MeandrosInfo")
-                        .and_then(|v| v.get(field))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        add(&mut keys, key);
-                    }
-                }
-            }
-        } else if matches!(asset.kind, AssetKind::Item | AssetKind::Resource) {
+        if asset.kind == AssetKind::Resource {
             for field in ["NAME", "DESCRIPTION", "LORE"] {
                 for key in resource_text_keys(&asset.key, field) {
                     add(&mut keys, &key);

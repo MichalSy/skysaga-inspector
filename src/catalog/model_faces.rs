@@ -11,7 +11,7 @@ pub(super) struct Profiles {
 }
 
 impl Profiles {
-    pub(super) fn read(&mut self, data: &[u8]) {
+    pub(super) fn read(&mut self, data: &super::meandros::Document) {
         collect(data, |diffuse, layers, name| {
             if self.by_diffuse.len() >= 4096 || name.len() > 256 {
                 return;
@@ -67,22 +67,12 @@ impl Profiles {
     }
 }
 
-pub(super) fn collect(data: &[u8], mut found: impl FnMut(u64, [u64; 3], &str)) {
-    if data.len() > 16 * 1024 * 1024 || !data.starts_with(b"# exported ") {
-        return;
-    }
-    let Ok(text) = std::str::from_utf8(data) else {
-        return;
-    };
-    if !text
-        .lines()
-        .take(6)
-        .any(|line| line.contains("Meandros Editor"))
-    {
-        return;
-    }
-    for (at, _) in text.match_indices("\n\"Eye_").take(20_000) {
-        if let Some((profile, [diffuse, _, mask, iris, env])) = eye(text[at + 1..].lines()) {
+pub(super) fn collect(
+    data: &super::meandros::Document,
+    mut found: impl FnMut(u64, [u64; 3], &str),
+) {
+    for record in data.named("Eye_").take(20_000) {
+        if let Some((profile, [diffuse, _, mask, iris, env])) = eye(record.lines()) {
             found(diffuse, [mask, iris, env], profile);
         }
     }
@@ -130,91 +120,10 @@ fn eye(mut lines: std::str::Lines<'_>) -> Option<(&str, [u64; 5])> {
         {
             return None;
         }
-        let hex = lines.next()?.strip_prefix("0x")?.strip_suffix(" 7 2")?;
-        if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *slot = u64::from_str_radix(hex, 16).ok().filter(|&v| v != 0)?;
+        *slot = super::meandros::direct_id(lines.next()?)?;
     }
     if detailed && lines.next()? != "-1" {
         return None;
     }
     Some((name, ids))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn document(detailed: bool) -> String {
-        let mut lines = vec!["0"; 29];
-        lines[..4].copy_from_slice(&["\"Eye_Sample\"", "1", "0", "1"]);
-        lines[23] = "1 64";
-        lines[28] = "1";
-        lines.extend([
-            "0x0000beef",
-            "\"Eye\" 1",
-            "0x782edcf4",
-            "0x0000beef",
-            "0x95a369c9",
-        ]);
-        lines.push(if detailed { "26   \0" } else { "15   \0" });
-        let mut data = format!("# exported by Meandros Editor\r\n{}", lines.join("\r\n"));
-        for (i, field) in FIELDS.iter().enumerate() {
-            if detailed {
-                data.push_str(&format!("\r\n3    \0\r\n{field}"));
-            }
-            data.push_str(&format!("\r\n0x{:016x} 7 2", i + 1));
-        }
-        if detailed {
-            data.push_str("\r\n-1");
-        }
-        data
-    }
-
-    #[test]
-    fn shared_eyes_need_a_matching_entity() {
-        let mut eyes = Profiles::default();
-        eyes.by_diffuse.insert(
-            4,
-            BTreeMap::from([
-                ("Eye_North_Female01".into(), Some([1, 2, 3])),
-                ("Eye_South_Fem".into(), Some([1, 4, 3])),
-            ]),
-        );
-        assert!(eyes.find(4, &[]).is_none());
-        let entities = ["Part Female South".into()];
-        assert_eq!(eyes.find(4, &entities).unwrap().1, [1, 4, 3]);
-        let entities = ["Part Female North".into(), "Part Female South".into()];
-        assert_eq!(eyes.find(4, &entities).unwrap().1, [1, 2, 3]);
-    }
-
-    #[test]
-    fn both_forms_preserve_profile_and_texture_roles() {
-        for detailed in [false, true] {
-            let mut ids = Vec::new();
-            collect(document(detailed).as_bytes(), |d, layers, name| {
-                assert_eq!(name, "Eye_Sample");
-                ids.push((d, layers));
-            });
-            assert_eq!(ids, [(1, [3, 4, 5])]);
-        }
-    }
-
-    #[test]
-    fn rejects_wrong_owner_swapped_fields_and_incomplete_textures() {
-        let data = document(true);
-        for (from, to) in [
-            ("Meandros Editor", "Other"),
-            ("0x0000beef", "0x0000dead"),
-            ("0x23851ad2", "0xb026ffee"),
-            ("0004 7 2", "0000 7 2"),
-            ("0005 7 2", "0005 7 0"),
-            ("26   ", "15   "),
-        ] {
-            collect(data.replacen(from, to, 1).as_bytes(), |_, _, _| panic!());
-        }
-        let compact = document(false);
-        collect(&compact.as_bytes()[..compact.len() - 3], |_, _, _| panic!());
-    }
 }

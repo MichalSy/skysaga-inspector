@@ -1,11 +1,12 @@
 //! Laufzeit-Zuordnung der Original-Sprachtabellen. Keine festen Bank-, Zeilen- oder Ressourcen-IDs.
 use crate::{
-    AssetKind, Catalog,
-    bpc::{Archive, TextRow},
+    Catalog,
+    bpc::TextRow,
+    bpc_assets::{Loader, Resource},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::{Component, Path},
+    path::Path,
 };
 use whatlang::Lang;
 
@@ -90,72 +91,48 @@ struct Family {
 
 impl OriginalLocales {
     pub fn load(original: &Path, catalog: &Catalog) -> Self {
-        let Ok(root) = original.canonicalize() else {
+        let Ok(loader) = Loader::from_catalog(original, catalog, Default::default()) else {
             return Self::default();
         };
-        let mut banks: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-        for asset in catalog
+        Self::from_catalog(catalog, |source| loader.text(source).ok())
+    }
+
+    pub(crate) fn from_catalog(
+        catalog: &Catalog,
+        mut load: impl FnMut(&Resource) -> Option<Vec<TextRow>>,
+    ) -> Self {
+        let tables: BTreeSet<_> = catalog
             .assets
             .iter()
-            .filter(|a| a.kind == AssetKind::StringTable)
+            .filter_map(Resource::from_table)
             .take(MAX_TABLES)
-        {
-            let Some(row) = asset
-                .data
-                .as_ref()
-                .and_then(|v| v.get("row"))
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            let relative = Path::new(&asset.source.path);
-            if relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-            {
-                banks.entry(&asset.source.path).or_default().insert(row);
-            }
-        }
+            .collect();
         let mut families: HashMap<Vec<u32>, Vec<Vec<String>>> = HashMap::new();
         let (mut total_rows, mut total_bytes) = (0usize, 0usize);
-        for (bank, rows) in banks {
-            let Ok(path) = root.join(bank).canonicalize() else {
+        for source in tables {
+            let Some(rows) = load(&source) else {
                 continue;
             };
-            if !path.starts_with(&root) {
+            total_rows = total_rows.saturating_add(rows.len());
+            total_bytes = total_bytes.saturating_add(rows.iter().map(|r| r.text.len()).sum());
+            if total_rows > MAX_ROWS || total_bytes > MAX_TEXT_BYTES {
+                break;
+            }
+            let (ids, mut texts): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .map(|TextRow { id, text, .. }| (id, text))
+                .unzip();
+            if ids.is_empty() || (!families.contains_key(&ids) && families.len() >= MAX_FAMILIES) {
                 continue;
             };
-            let Ok(mut archive) = Archive::open(&path) else {
-                continue;
-            };
-            for row in rows {
-                let Ok(rows) = archive.read_text(row) else {
-                    continue;
-                };
-                total_rows = total_rows.saturating_add(rows.len());
-                total_bytes = total_bytes.saturating_add(rows.iter().map(|r| r.text.len()).sum());
-                if total_rows > MAX_ROWS || total_bytes > MAX_TEXT_BYTES {
-                    break;
+            texts.iter_mut().for_each(|t| {
+                if t.trim().is_empty() {
+                    t.clear();
                 }
-                let (ids, mut texts): (Vec<_>, Vec<_>) = rows
-                    .into_iter()
-                    .map(|TextRow { id, text, .. }| (id, text))
-                    .unzip();
-                if ids.is_empty()
-                    || (!families.contains_key(&ids) && families.len() >= MAX_FAMILIES)
-                {
-                    continue;
-                };
-                texts.iter_mut().for_each(|t| {
-                    if t.trim().is_empty() {
-                        t.clear();
-                    }
-                });
-                let variants = families.entry(ids).or_default();
-                if variants.len() < MAX_VARIANTS && !variants.contains(&texts) {
-                    variants.push(texts);
-                }
+            });
+            let variants = families.entry(ids).or_default();
+            if variants.len() < MAX_VARIANTS && !variants.contains(&texts) {
+                variants.push(texts);
             }
         }
         let mut families: Vec<_> = families
@@ -365,62 +342,4 @@ fn classify_family(variants: &[Vec<String>], known: Vec<Lang>) -> BTreeMap<Local
 }
 
 /// Nichtkryptografische Spiel-ID: CRC-32, nicht reflektiert, Init und XOR-Out null.
-pub fn text_id(key: &str) -> u32 {
-    let mut crc = 0u32;
-    for b in key.to_lowercase().bytes() {
-        crc ^= u32::from(b) << 24;
-        for _ in 0..8 {
-            crc = (crc << 1)
-                ^ if crc & 0x8000_0000 != 0 {
-                    0x04c1_1db7
-                } else {
-                    0
-                };
-        }
-    }
-    crc
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn observed_quest_ids() {
-        assert_eq!(
-            text_id("CHALLENGE_NAME_BLACKSMITH_CRAFT_RESOURCE"),
-            0xa8d9_7582
-        );
-        assert_eq!(
-            text_id("challenge_desc_blacksmith_craft_resource"),
-            0x4eb6_9835
-        );
-    }
-    #[test]
-    fn falls_back_to_english_per_missing_key() {
-        let id = text_id("fixture");
-        let tables = BTreeMap::from([
-            (Locale::En, HashMap::from([(id, "English".into())])),
-            (Locale::De, HashMap::new()),
-            (Locale::Fr, HashMap::from([(id, "Français".into())])),
-        ]);
-        let texts = OriginalLocales {
-            tables,
-            ..Default::default()
-        };
-        assert_eq!(
-            texts.resolve(Locale::De, "fixture"),
-            Some(Localized {
-                text: "English",
-                english_fallback: true
-            })
-        );
-        assert_eq!(
-            texts.resolve(Locale::Fr, "fixture"),
-            Some(Localized {
-                text: "Français",
-                english_fallback: false
-            })
-        );
-        assert!(texts.resolve(Locale::En, "missing").is_none());
-    }
-}
+pub use crate::bpc_assets::key as text_id;

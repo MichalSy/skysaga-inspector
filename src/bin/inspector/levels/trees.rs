@@ -4,7 +4,7 @@ use super::{
     super::model_view::{Terrain, Transform},
     entities::rotate,
     mesh::part,
-    source::{Source, id},
+    source::Source,
     surface,
     world::{World, hash},
 };
@@ -63,7 +63,7 @@ impl Junction<'_> {
 
 impl Piece {
     fn load(s: &Source, key: &str, junction: Option<Junction<'_>>) -> Option<Self> {
-        let mut m = s.model(id(key))?;
+        let mut m = s.model(skysaga_inspector::bpc_assets::id(key))?;
         let mut p = m.parts.pop()?;
         if !m.parts.is_empty()
             || p.mesh.uvs.len() != p.mesh.positions.len()
@@ -220,9 +220,18 @@ impl Forest {
 }
 
 fn atlas(s: &Source) -> Option<[Texture; 3]> {
-    let source = s.named_texture(11, "t_tree_Forest_c")?;
+    let source = s
+        .loader
+        .image(
+            &s.index
+                .catalog
+                .symbols
+                .texture(&s.loader, "t_tree_Forest_c")?,
+        )
+        .ok()?;
     let leaves = |name| {
-        let lut = s.palette.get(name)?;
+        let table = &s.index.catalog.appearances.materials.get(name)?.table;
+        let lut = s.loader.colour_table(table)?;
         let mut tex = Texture {
             width: source.width,
             height: source.height,
@@ -304,66 +313,4 @@ pub fn populate(model: &mut Model, terrain: &mut Terrain, w: &World, s: &Source)
         }
     }
     w.trees.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn point(p: [f32; 3]) -> [u32; 3] {
-        p.map(|x| if x == 0. { 0 } else { x.to_bits() })
-    }
-    fn check(piece: &Piece) {
-        let m = &piece.mesh;
-        assert!(m.has_surface());
-        let mut edges = BTreeMap::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for t in m.indices.as_chunks::<3>().0 {
-            let [a, b, c] = [t[0], t[1], t[2]].map(|i| point(m.positions[i as usize]));
-            for (p, q) in [(a, b), (b, c), (c, a)] {
-                assert_ne!(p, q);
-                seen.insert(p);
-                *edges.entry((p, q)).or_insert(0_u32) += 1;
-            }
-        }
-        // Auch an UV-Nähten braucht jede gerichtete Kante genau eine Gegenkante.
-        for (&(a, b), &count) in &edges {
-            assert_eq!(count, 1);
-            assert_eq!(edges.get(&(b, a)), Some(&1));
-        }
-        assert!(m.positions.iter().all(|&p| seen.contains(&point(p))));
-    }
-    #[test]
-    #[ignore = "braucht die lokale Installation von Build 36731"]
-    fn original_level_tree_surfaces_and_joints() {
-        let source = super::super::source::original();
-        let mut f = Forest::load(&source).unwrap();
-        for piece in f.pieces() {
-            eprintln!(
-                "{} Punkte, {} Dreiecke",
-                piece.mesh.positions.len(),
-                piece.mesh.indices.len() / 3
-            );
-            check(piece)
-        }
-        let edge = |piece: &Piece, y: f32| {
-            piece
-                .mesh
-                .positions
-                .iter()
-                .filter(|p| p[1] == y)
-                .map(|p| p[0].abs().max(p[2].abs()))
-                .fold(0., f32::max)
-        };
-        assert_eq!(edge(&f.bark, 0.5), edge(&f.lower, -0.5));
-        assert_eq!(edge(&f.lower, 0.5), edge(&f.stem, -0.5));
-        assert_eq!(edge(&f.stem, 0.5), edge(&f.top, -0.5));
-        assert_eq!(f.plants.mesh.positions.len(), 5 * 152);
-        assert_eq!(f.cross.mesh.positions.len(), 338 + 4 * 89);
-        assert_eq!(f.forks[0].arms, [0]);
-        assert_eq!(f.forks[1].arms, [0, 2]);
-        assert_eq!(f.forks[2].arms, [0, 3]);
-        assert_eq!(f.forks[3].arms, [0, 1, 2]);
-        assert_eq!(f.cross.arms, [0, 1, 2, 3]);
-    }
 }

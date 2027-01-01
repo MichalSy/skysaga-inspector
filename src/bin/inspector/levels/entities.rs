@@ -3,15 +3,15 @@
 use super::{
     super::model_view::{Terrain, Transform},
     source::Source,
-    world::{Placement, World},
+    world::World,
 };
-use skysaga_inspector::bpc_mesh::Model;
+use skysaga_inspector::{bpc_appearance::Textures, bpc_mesh::ModelPart};
 use std::collections::BTreeMap;
 
-fn foot(m: &Model) -> Option<[f32; 3]> {
+fn foot(parts: &[ModelPart]) -> Option<[f32; 3]> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for part in m.parts.iter().filter(|p| !p.points) {
+    for part in parts.iter().filter(|p| !p.points) {
         for &idx in &part.mesh.indices {
             let v = part.mesh.positions.get(idx as usize)?;
             for i in 0..3 {
@@ -32,81 +32,62 @@ pub(super) fn rotate([x, y, z]: [f32; 3], (sin, cos): (f32, f32)) -> [f32; 3] {
     [cos * x + sin * z, y, cos * z - sin * x]
 }
 
-pub fn place(target: &mut Model, terrain: &mut Terrain, w: &World, source: &Source) -> usize {
-    let mut requests = BTreeMap::<&str, Vec<&Placement>>::new();
-    for p in &w.props {
-        requests.entry(&p.name).or_default().push(p)
+pub(super) struct Prop {
+    pub parts: Vec<ModelPart>,
+    poses: Vec<Transform>,
+}
+
+pub(super) fn load<'a>(
+    world: &'a World,
+    source: &Source,
+    textures: &mut Textures,
+) -> BTreeMap<&'a str, Prop> {
+    let mut groups = BTreeMap::<&str, Vec<Transform>>::new();
+    groups.entry("CrumbleVoxel").or_default();
+    for p in &world.props {
+        groups
+            .entry(&p.name)
+            .or_default()
+            .push(Transform::new(p.at, p.yaw, false));
     }
+    groups
+        .into_iter()
+        .filter_map(|(name, poses)| {
+            let (model, _) = source.index.template(name)?;
+            let data = model.data.as_ref()?;
+            let parts = source
+                .loader
+                .static_parts(data, &source.slots(name), textures)?;
+            Some((name, Prop { parts, poses }))
+        })
+        .collect()
+}
+
+pub(super) fn place(
+    target: &mut Vec<ModelPart>,
+    terrain: &mut Terrain,
+    props: BTreeMap<&str, Prop>,
+) -> usize {
     let mut used = 0;
-    let mut remaining = 1_500_000;
-    let mut bytes = 128 * 1024 * 1024;
-    for (name, instances) in requests {
-        let Some(m) = source.templates.get(name) else {
-            continue;
-        };
-        let Some(mut prop) = source.model(m.id) else {
-            continue;
-        };
-        let n = prop.parts.len();
-        source
-            .palette
-            .apply(source, &mut prop, [(name, &source.models[&m.id], 0..n)]);
-        let Some(foot) = foot(&prop) else {
-            continue;
-        };
-        let textures = prop.textures.iter().map(|t| t.rgba.len()).sum::<usize>();
-        if textures == 0 || textures > bytes {
+    for Prop { parts, poses } in props.into_values() {
+        let Some(foot) = foot(&parts) else { continue };
+        if poses.is_empty() {
             continue;
         }
-        let offset = target.textures.len();
-        let before = target.parts.len();
-        let poses: Vec<_> = instances
-            .iter()
-            .map(|p| Transform::new(p.at, p.yaw, false))
-            .collect();
-        for mut piece in prop.parts {
-            let mesh = &mut piece.mesh;
-            let total = mesh.positions.len().saturating_mul(poses.len());
-            if piece.points
-                || total > remaining
-                || mesh.indices.len().saturating_mul(poses.len()) > 1_500_000
-            {
+        let before = target.len();
+        for mut piece in parts {
+            if piece.points {
                 continue;
             }
-            piece.surfaces.retain_mut(|surface| {
-                let Some(slot) = surface.texture.filter(|i| *i < prop.textures.len()) else {
-                    return false;
-                };
-                if surface.count == 0
-                    || surface.start.saturating_add(surface.count) > mesh.indices.len()
-                {
-                    return false;
-                }
-                surface.texture = Some(slot + offset);
-                surface.maps = surface.maps.map(|maps| maps.map(|v| v + offset));
-                if let Some(face) = &mut surface.face {
-                    face.eye = face.eye.map(|channels| channels.map(|v| v + offset));
-                    face.environment = face.environment.map(|v| v + offset);
-                }
-                true
-            });
-            if piece.surfaces.is_empty() {
-                continue;
-            }
-            for p in &mut mesh.positions {
+            for p in &mut piece.mesh.positions {
                 *p = std::array::from_fn(|i| p[i] - foot[i]);
             }
-            piece.texture = piece.surfaces[0].texture;
-            remaining -= total;
-            terrain.placements.insert(target.parts.len(), poses.clone());
-            target.parts.push(piece);
+            terrain.placements.insert(target.len(), poses.clone());
+            target.push(piece);
         }
-        if target.parts.len() == before {
-            continue;
+        if target.len() > before {
+            used += poses.len();
         }
-        target.textures.extend(prop.textures);
-        bytes -= textures;
-        used += instances.len();
     }
     used
 }

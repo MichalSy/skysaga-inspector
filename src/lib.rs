@@ -1,5 +1,7 @@
-//! Lesender Katalog für getrennte Original- und Referenzquellen.
+//! Lesender Katalog für die lokale Originalinstallation.
 pub mod bpc;
+pub mod bpc_appearance;
+pub mod bpc_assets;
 pub mod bpc_clips;
 pub mod bpc_crc;
 mod bpc_material;
@@ -11,6 +13,7 @@ pub mod bpc_tracks;
 pub mod bpc_ui;
 mod catalog;
 pub use catalog::levels;
+pub mod local;
 pub mod original_locale;
 pub mod quest_content;
 
@@ -20,8 +23,17 @@ use std::{io, path::Path};
 
 pub const REFERENCE_BUILD: u32 = 36731;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default, skip_serializing_if = "bpc_appearance::Appearances::is_empty")]
+    pub appearances: bpc_appearance::Appearances,
+    /// Laufzeitindex ohne Dateihandles oder dekodierte Nutzdaten.
+    #[serde(skip)]
+    pub symbols: levels::Symbols,
+    #[serde(skip)]
+    pub directories: bpc_assets::Directories,
+    #[serde(skip)]
+    pub models: bpc_assets::ModelIndex,
     pub build: Option<u32>,
     pub assets: Vec<Asset>,
     pub diagnostics: Vec<Diagnostic>,
@@ -47,22 +59,12 @@ pub enum AssetKind {
     Container,
     Quest,
     Entity,
-    Item,
     Resource,
-    QuestVendor,
-    Adventure,
-    LootTable,
-    LootList,
-    RewardMail,
     Model,
     Animation,
-    UiStyle,
-    AudioBank,
-    AudioEvent,
     StringTable,
     TextEntry,
     BpcTexture,
-    Landmark,
     UiLayout,
 }
 
@@ -77,8 +79,6 @@ pub enum AssetStatus {
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Original,
-    ReferenceBundle,
-    ReferenceDerived,
     LocalMedia,
 }
 
@@ -117,22 +117,17 @@ pub enum ReferenceStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceEvidence {
+    OriginalModel,
+    OriginalIcon,
     ModelComponent,
     CreatureAttachment,
     CreatureBody,
     CreatureMount,
     CreatureType,
-    CreatureSetIcon,
-    CreatureActorIcon,
-    NpcPortrait,
     ModelIconManifest,
     ModelIconMaskPair,
     ModelIconBase,
     ModelIconResourceId,
-    ItemIconResourceName,
-    ItemIconModelManifest,
-    ItemIconModelMaskPair,
-    ItemIconWeaponManifest,
     UiTextureIdValueMatch,
     MeshTextureId,
     MeshTextureName,
@@ -144,9 +139,7 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// Inventarisiert die Originalinstallation (Installations- oder Client-Verzeichnis)
-/// und liest optional bekannte Tabellen aus der Wurzel der C#-Referenz.
-/// Quellenfehler nach dem Öffnen der Originalwurzel bleiben als Diagnosen sichtbar.
-pub fn build_catalog(original_root: &Path, reference_root: Option<&Path>) -> io::Result<Catalog> {
-    catalog::build(original_root, reference_root)
+/// Inventarisiert die Installation oder ihr Client-Verzeichnis.
+pub fn build_catalog(original: &Path) -> io::Result<Catalog> {
+    Ok(bpc_assets::Loader::new(original)?.catalog_with_locales()?.0)
 }

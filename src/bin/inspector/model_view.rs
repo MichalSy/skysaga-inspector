@@ -141,7 +141,7 @@ impl Viewer {
                 };
             }
             ui.separator();
-            if !self.scene.textures.is_empty() {
+            if !self.scene.gpu.textures.is_empty() {
                 ui.toggle_value(&mut self.textured, "Texturen");
             }
             ui.toggle_value(&mut self.light, "Licht");
@@ -349,32 +349,47 @@ struct Layer<'a> {
     placement: Option<([f32; 3], f32)>,
 }
 
-pub(super) struct Scene {
-    rest: Vec<[f32; 8]>,
-    fit: ([f32; 3], f32),
+// Alle Instanzen desselben Modells verwenden dieselben Texturen,
+// Dreiecksindizes und dasselbe Programm. Nur die Pose ändert Vertices.
+struct Geometry {
     gl: Arc<glow::Context>,
     program: glow::Program,
-    vao: glow::VertexArray,
-    buffers: Vec<glow::Buffer>,
+    index: glow::Buffer,
     textures: Vec<glow::Texture>,
-    parts: Vec<Vec<Draw>>,
-    terrain: Terrain,
-    bounds: Vec<Option<Fit>>,
 }
 
-// Der Viewer lebt im eframe-Fenster. Alle Glow-Aufrufe erfolgen auf dem
-// UI-Thread mit dessen aktuellem OpenGL-Kontext, auch beim Modellwechsel.
-impl Drop for Scene {
+impl Drop for Geometry {
     fn drop(&mut self) {
         unsafe {
             for &t in &self.textures {
                 self.gl.delete_texture(t);
             }
+            self.gl.delete_buffer(self.index);
+            self.gl.delete_program(self.program);
+        }
+    }
+}
+
+pub(super) struct Scene {
+    rest: Arc<Vec<[f32; 8]>>,
+    fit: ([f32; 3], f32),
+    gl: Arc<glow::Context>,
+    gpu: Arc<Geometry>,
+    vao: glow::VertexArray,
+    buffers: Vec<glow::Buffer>,
+    parts: Arc<Vec<Vec<Draw>>>,
+    terrain: Terrain,
+    bounds: Vec<Option<Fit>>,
+}
+
+// Alle Glow-Aufrufe erfolgen auf dem UI-Thread im aktiven Kontext.
+impl Drop for Scene {
+    fn drop(&mut self) {
+        unsafe {
             for &b in &self.buffers {
                 self.gl.delete_buffer(b);
             }
             self.gl.delete_vertex_array(self.vao);
-            self.gl.delete_program(self.program);
         }
     }
 }
@@ -388,7 +403,7 @@ impl Scene {
         let mut scene = Self::upload(gl, model, ([0.; 3], 1.))?;
         scene.set_terrain(terrain)?;
         if model.motion.is_none() {
-            scene.rest = Vec::new();
+            scene.rest = Arc::default();
             scene.bounds = model
                 .parts
                 .iter()
@@ -470,49 +485,19 @@ impl Scene {
         // Die Eingaben wurden auf endliche Werte, Dimensionen und Indizes geprüft.
         unsafe {
             let program = compile(gl, VERTEX, FRAGMENT)?;
-            let vao = gl
-                .create_vertex_array()
+            let index = gl
+                .create_buffer()
                 .inspect_err(|_| gl.delete_program(program))?;
-            let mut scene = Self {
-                rest: Vec::new(),
-                fit,
+            let mut gpu = Geometry {
                 gl: gl.clone(),
                 program,
-                vao,
-                buffers: vec![],
-                textures: vec![],
-                parts,
-                terrain: Terrain::default(),
-                bounds: Vec::new(),
+                index,
+                textures: Vec::new(),
             };
-            gl.bind_vertex_array(Some(vao));
-            for (target, bytes) in [
-                (glow::ARRAY_BUFFER, bytemuck::cast_slice(&vertices)),
-                (glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&indices)),
-            ] {
-                let b = gl.create_buffer()?;
-                scene.buffers.push(b);
-                gl.bind_buffer(target, Some(b));
-                gl.buffer_data_u8_slice(
-                    target,
-                    bytes,
-                    if target == glow::ARRAY_BUFFER && model.motion.is_some() {
-                        glow::DYNAMIC_DRAW
-                    } else {
-                        glow::STATIC_DRAW
-                    },
-                );
-            }
-            for (i, n, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] {
-                gl.enable_vertex_attrib_array(i);
-                gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, offset);
-            }
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.active_texture(glow::TEXTURE0);
             for t in &model.textures {
                 let texture = gl.create_texture()?;
-                scene.textures.push(texture);
+                gpu.textures.push(texture);
                 gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
@@ -536,10 +521,94 @@ impl Scene {
                 gl.generate_mipmap(glow::TEXTURE_2D);
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
-            scene.rest = vertices;
+            Self::bind(
+                Arc::new(gpu),
+                fit,
+                Arc::new(vertices),
+                Arc::new(parts),
+                model.motion.is_some(),
+                Some(&indices),
+            )
+        }
+    }
+
+    pub(super) fn animated(
+        gl: &Arc<glow::Context>,
+        model: &Model,
+        count: usize,
+    ) -> Result<Vec<Arc<Self>>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let first = Arc::new(Self::upload(gl, model, ([0.; 3], 1.))?);
+        let mut instances = vec![first.clone()];
+        for _ in 1..count {
+            let copy = Self::bind(
+                first.gpu.clone(),
+                first.fit,
+                first.rest.clone(),
+                first.parts.clone(),
+                true,
+                None,
+            )?;
+            instances.push(Arc::new(copy));
+        }
+        Ok(instances)
+    }
+
+    fn bind(
+        gpu: Arc<Geometry>,
+        fit: Fit,
+        rest: Arc<Vec<[f32; 8]>>,
+        parts: Arc<Vec<Vec<Draw>>>,
+        dynamic: bool,
+        indices: Option<&[u32]>,
+    ) -> Result<Self, String> {
+        let gl = gpu.gl.clone();
+        unsafe {
+            let vao = gl.create_vertex_array()?;
+            let mut scene = Self {
+                rest,
+                fit,
+                gl: gl.clone(),
+                gpu,
+                vao,
+                buffers: Vec::new(),
+                parts,
+                terrain: Terrain::default(),
+                bounds: Vec::new(),
+            };
+            let buffer = gl.create_buffer()?;
+            scene.buffers.push(buffer);
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&scene.rest),
+                if dynamic {
+                    glow::DYNAMIC_DRAW
+                } else {
+                    glow::STATIC_DRAW
+                },
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(scene.gpu.index));
+            if let Some(indices) = indices {
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    bytemuck::cast_slice(indices),
+                    glow::STATIC_DRAW,
+                );
+            }
+            for (i, n, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] {
+                gl.enable_vertex_attrib_array(i);
+                gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, offset);
+            }
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
             Ok(scene)
         }
     }
+
     fn write(&self, vertices: &[[f32; 8]]) {
         // Der erste Puffer ist der Vertexpuffer. Der Indexpuffer bleibt gleich.
         unsafe {
@@ -592,9 +661,9 @@ impl Scene {
                 gl.clear(glow::DEPTH_BUFFER_BIT);
             }
             gl.disable(glow::BLEND);
-            gl.use_program(Some(self.program));
+            gl.use_program(Some(self.gpu.program));
             gl.bind_vertex_array(Some(self.vao));
-            let uniform = |name| gl.get_uniform_location(self.program, name);
+            let uniform = |name| gl.get_uniform_location(self.gpu.program, name);
             if let Some(view) = layer.view {
                 let inv = 1. / (view.fov * 0.5).tan();
                 gl.uniform_4_f32(
@@ -606,7 +675,7 @@ impl Scene {
                 );
                 gl.uniform_3_f32_slice(uniform("observer").as_ref(), &view.eye);
                 if let Some(lighting) = layer.lighting {
-                    lighting.apply(gl, self.program, view.eye);
+                    lighting.apply(gl, self.gpu.program, view.eye);
                 }
                 let (offset, yaw) = layer.placement.unwrap_or_default();
                 gl.uniform_3_f32_slice(uniform("placement").as_ref(), &offset);
@@ -660,7 +729,7 @@ impl Scene {
                 .filter(|(i, _)| visible.get(*i).copied().unwrap_or(true))
                 .flat_map(|(i, draws)| draws.iter().map(move |d| (i, d)))
             {
-                let texture = p.texture.map(|i| self.textures[i]);
+                let texture = p.texture.map(|i| self.gpu.textures[i]);
                 gl.bind_texture(glow::TEXTURE_2D, texture);
                 gl.uniform_1_i32(
                     uniform("useTexture").as_ref(),
@@ -682,7 +751,7 @@ impl Scene {
                             (glow::TEXTURE5, m.other[2]),
                         ] {
                             gl.active_texture(unit);
-                            gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[slot]));
+                            gl.bind_texture(glow::TEXTURE_2D, Some(self.gpu.textures[slot]));
                         }
                         gl.active_texture(glow::TEXTURE0);
                     }
@@ -710,17 +779,17 @@ impl Scene {
                 if let Some([first, second]) = layers.or(maps) {
                     if let Some(env) = reflection {
                         gl.active_texture(glow::TEXTURE3);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[env]));
+                        gl.bind_texture(glow::TEXTURE_2D, Some(self.gpu.textures[env]));
                     }
                     for (unit, id) in [(glow::TEXTURE1, first), (glow::TEXTURE2, second)] {
                         gl.active_texture(unit);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[id]));
+                        gl.bind_texture(glow::TEXTURE_2D, Some(self.gpu.textures[id]));
                     }
                     gl.active_texture(glow::TEXTURE0);
                 }
                 gl.uniform_1_i32(uniform("cutout").as_ref(), p.cutout as i32);
                 self.draw_part(
-                    self.program,
+                    self.gpu.program,
                     part,
                     p,
                     layer

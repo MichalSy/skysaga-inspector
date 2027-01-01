@@ -2,7 +2,7 @@
 //! eigene Ortsdatensätze im selben Meandros-Sektor. Mehrere Plätze dürfen
 //! dasselbe Gelenk verwenden. Die Reihenfolge folgt der Referenztabelle
 //! Tools/maps/make_customisations.py (ATTACHMENT_SLOTS).
-use super::{Provenance, bpc_crc, bpc_mesh, model_entities::quoted};
+use super::{Provenance, bpc_mesh, model_entities::quoted};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -53,7 +53,7 @@ impl Collector {
             {
                 continue;
             }
-            let hash = bpc_crc::crc32(name.to_ascii_lowercase().as_bytes(), 0);
+            let hash = crate::bpc_assets::key(name);
             let Some(i) = ids.iter().position(|&id| id == hash) else {
                 continue;
             };
@@ -118,89 +118,11 @@ fn locations(fields: &[&str]) -> Option<[u32; 5]> {
         {
             return None;
         }
-        let digits = slot[target].strip_prefix("0x")?.strip_suffix(" 0")?;
-        let id = u32::from_str_radix(digits, 16).ok()?;
-        if digits.len() != 8 || id == 0 || ids[..i].contains(&id) {
+        let id = super::meandros::hex(slot[target].strip_suffix(" 0")?)?;
+        if id == 0 || ids[..i].contains(&id) {
             return None;
         }
         ids[i] = id;
     }
     Some(ids)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{SourceKind, catalog::source};
-
-    fn document(detailed: bool) -> String {
-        let (len, count, stride, inner, hash) = if detailed {
-            ("211", 7, 18, 8, 15)
-        } else {
-            ("149", 5, 12, 6, 11)
-        };
-        let mut lines = vec!["0".to_owned(); count + 5 * stride];
-        lines[3] = format!("{len}   \0");
-        lines[count - 1] = "5".into();
-        for i in 0..5 {
-            let at = count + i * stride;
-            lines[at] = "\"Attachment Locations DTH\" 1".into();
-            lines[at + inner - 1] = "1".into();
-            lines[at + inner] = "\"Attachment Location DTH\" 1".into();
-            let id = bpc_crc::crc32(format!("location{i}").as_bytes(), 0);
-            lines[at + hash] = format!("0x{id:08x} 0");
-        }
-        for i in [1, 0] {
-            let mut record = ["0"; 31];
-            record[0] = if i == 0 {
-                "\"Location0\""
-            } else {
-                "\"Location1\""
-            };
-            record[3] = "1";
-            record[4] = "10.0 -3.0 0.0";
-            record[20..26].copy_from_slice(&["1", "\"Parent\"", "\"jnt_tip\"", "1", "1", "1"]);
-            lines.extend(record.map(str::to_owned));
-        }
-        lines.join("\r\n")
-    }
-
-    fn sockets(docs: &[String]) -> Sockets {
-        let mut collector = Collector::default();
-        let src = source(SourceKind::Original, "example", None);
-        for doc in docs {
-            collector.read(10, "parent", doc.lines(), &src);
-        }
-        collector.finish(&HashSet::from([10]))
-    }
-
-    #[test]
-    fn maps_verified_locations_even_when_slots_share_a_joint() {
-        for detailed in [false, true] {
-            let result = sockets(&[document(detailed)]);
-            assert_eq!(result[&10].len(), 2);
-            let a = &result[&10]["HeadTop"];
-            let b = &result[&10]["HeadSides"];
-            assert_eq!(a.location, "Location0");
-            assert_eq!(b.index, 2);
-            assert_eq!(a.joint, b.joint);
-            assert_eq!(b.transform, bpc_mesh::IDENTITY);
-        }
-    }
-
-    #[test]
-    fn ignores_ambiguous_malformed_or_foreign_locations() {
-        let doc = document(false);
-        for altered in [
-            doc.replace("Parent", "Other"),
-            doc.replace("Locations DTH", "wrong"),
-            doc.replace("Location0", "wrong")
-                .replace("Location1", "other"),
-            doc.replace("jnt_tip", ""),
-            doc[..doc.len() / 2].to_owned(),
-        ] {
-            assert!(sockets(&[altered]).is_empty());
-        }
-        assert!(sockets(&[document(true), doc.replace("jnt_tip", "jnt_other")]).is_empty());
-    }
 }

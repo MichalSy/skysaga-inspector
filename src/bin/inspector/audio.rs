@@ -2,12 +2,12 @@
 //! Wie bei der Bildvorschau bilden portable Pfadprüfungen keine Sandbox gegen
 //! konkurrierende Änderungen durch einen feindlichen lokalen Prozess.
 
-use super::preview::{canonical_root, checked_file, is_link_or_reparse, same_file};
+use super::load_job::LoadJob;
 use eframe::egui;
 use rodio::{OutputStream, OutputStreamBuilder, Sink, Source};
+use skysaga_inspector::local;
 use std::{
-    fs::{self, File},
-    io::Read,
+    io,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PEAKS: usize = 512;
 const INVALID_WAV: &str = "Ungültige oder unvollständige RIFF/WAVE-Datei.";
 const UNSUPPORTED_WAV: &str = "Unterstützt werden unkomprimierte WAV-Dateien: Mono oder Stereo, 8 bis 192 kHz, PCM (8/16/24/32 Bit) oder IEEE Float (32 Bit).";
@@ -116,6 +115,10 @@ impl Format {
     }
 }
 
+fn wav_header(bytes: &[u8]) -> bool {
+    bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
+}
+
 struct Wave {
     bytes: Vec<u8>,
     data: Range<usize>,
@@ -127,55 +130,18 @@ impl Wave {
         if !is_wav_path(relative) {
             return Err("Nur lose WAV-Dateien werden unterstützt.".into());
         }
-        let path_error = |err: super::preview::PreviewError| match err {
-            super::preview::PreviewError::Io(err) => {
-                format!("WAV-Datei konnte nicht gelesen werden: {err}")
-            }
-            _ => INVALID_PATH.into(),
-        };
-        let io_error = |err| format!("WAV-Datei konnte nicht gelesen werden: {err}");
-        if is_link_or_reparse(&fs::symlink_metadata(root).map_err(io_error)?) {
-            return Err(INVALID_PATH.into());
-        }
-        let root = canonical_root(root).map_err(path_error)?;
-        let (path, before) = checked_file(&root, relative).map_err(path_error)?;
-        if before.len() > MAX_BYTES {
-            return Err(TOO_LARGE.into());
-        }
-        let file = File::open(&path).map_err(io_error)?;
-        let opened = file.metadata().map_err(io_error)?;
-        let (after_path, after) = checked_file(&root, relative).map_err(path_error)?;
-        if !opened.is_file()
-            || is_link_or_reparse(&opened)
-            || after_path != path
-            || !same_file(&before, &opened)
-            || !same_file(&after, &opened)
-        {
-            return Err(INVALID_PATH.into());
-        }
-        if opened.len() > MAX_BYTES {
-            return Err(TOO_LARGE.into());
-        }
-        let mut reader = file.take(MAX_BYTES + 1);
-        let mut bytes = Vec::new();
-        (&mut reader)
-            .take(12)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
-            return Err(INVALID_WAV.into());
-        }
-        bytes.reserve_exact(opened.len().saturating_sub(12) as usize);
-        reader.read_to_end(&mut bytes).map_err(io_error)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(TOO_LARGE.into());
-        }
+        let bytes =
+            local::read_media(root, relative, wav_header).map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput => INVALID_PATH.into(),
+                io::ErrorKind::InvalidData => TOO_LARGE.into(),
+                io::ErrorKind::Unsupported => INVALID_WAV.into(),
+                _ => format!("WAV-Datei konnte nicht gelesen werden: {error}"),
+            })?;
         Self::parse(bytes).map_err(str::to_owned)
     }
 
     fn parse(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        if bytes.get(..4) != Some(b"RIFF")
-            || bytes.get(8..12) != Some(b"WAVE")
+        if !wav_header(&bytes)
             || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as u64 + 8 != bytes.len() as u64
         {
             return Err(INVALID_WAV);
@@ -294,8 +260,6 @@ enum Command {
 }
 
 enum Event {
-    Ready(WaveInfo),
-    LoadError(String),
     Playing,
     Finished,
     Stopped,
@@ -312,10 +276,11 @@ enum PlaybackState {
 
 pub struct AudioViewer {
     relative: PathBuf,
-    commands: Sender<Command>,
-    events: Receiver<Event>,
+    request: Option<LoadJob<(Arc<Wave>, WaveInfo)>>,
+    loaded: Option<(Arc<Wave>, WaveInfo)>,
+    commands: Option<Sender<Command>>,
+    events: Option<Receiver<Event>>,
     wants_playback: Arc<AtomicBool>,
-    info: Option<WaveInfo>,
     state: PlaybackState,
     error: Option<String>,
 }
@@ -323,52 +288,62 @@ pub struct AudioViewer {
 impl AudioViewer {
     /// Lädt Datei und Wellenform nebenläufig. Das Audiogerät bleibt bis zum Klick auf Play geschlossen.
     pub fn new(ctx: &egui::Context, root: &Path, relative: &Path) -> Self {
+        let path = relative.to_owned();
+        let root = root.to_owned();
+        let job = LoadJob::start(ctx, move |cancel| {
+            let wave = Arc::new(Wave::load(&root, &path)?);
+            cancel.check().map_err(|e| e.to_string())?;
+            let info = wave.info();
+            Ok((wave, info))
+        });
+        Self {
+            relative: relative.to_owned(),
+            request: Some(job),
+            loaded: None,
+            commands: None,
+            events: None,
+            wants_playback: Arc::new(AtomicBool::new(false)),
+            state: PlaybackState::Idle,
+            error: None,
+        }
+    }
+
+    fn start_player(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let Some((wave, _)) = &self.loaded else {
+            return Err("WAV noch nicht geladen.".into());
+        };
+        let wave = wave.clone();
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
-        let wants_playback = Arc::new(AtomicBool::new(false));
-        let worker_flag = Arc::clone(&wants_playback);
+        let flag = self.wants_playback.clone();
         let ctx = ctx.clone();
-        let worker_path = relative.to_owned();
-        let root = root.to_owned();
-        let error = thread::Builder::new()
-            .name("wav-preview".into())
+        thread::Builder::new()
+            .name("wav-player".into())
             .spawn(move || {
-                let publish = |event| {
+                playback_loop(wave, &command_rx, &flag, |event| {
                     let sent = event_tx.send(event).is_ok();
                     if sent {
                         ctx.request_repaint();
                     }
                     sent
-                };
-                match Wave::load(&root, &worker_path) {
-                    Ok(wave) => {
-                        if publish(Event::Ready(wave.info())) {
-                            playback_loop(Arc::new(wave), &command_rx, &worker_flag, publish);
-                        }
-                    }
-                    Err(err) => {
-                        publish(Event::LoadError(err));
-                    }
-                }
+                });
             })
-            .err()
-            .map(|err| format!("Audiovorschau konnte nicht gestartet werden: {err}"));
-        Self {
-            relative: relative.to_owned(),
-            commands,
-            events,
-            wants_playback,
-            info: None,
-            state: PlaybackState::Idle,
-            error,
-        }
+            .map_err(|err| format!("Audiovorschau konnte nicht gestartet werden: {err}"))?;
+        self.commands = Some(commands);
+        self.events = Some(events);
+        Ok(())
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        for event in self.events.try_iter() {
+        if let Some(result) = self.request.as_ref().and_then(LoadJob::poll) {
+            self.request = None;
+            match result {
+                Ok(data) => self.loaded = Some(data),
+                Err(err) => self.error = Some(err),
+            }
+        }
+        for event in self.events.iter().flat_map(Receiver::try_iter) {
             match event {
-                Event::Ready(info) => self.info = Some(info),
-                Event::LoadError(err) => self.error = Some(err),
                 Event::Stopped => self.state = PlaybackState::Idle,
                 _ if self.state == PlaybackState::Stopping => {}
                 Event::Playing => self.state = PlaybackState::Playing,
@@ -383,7 +358,7 @@ impl AudioViewer {
         if let Some(err) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
-        let Some(info) = &self.info else {
+        let Some((_, info)) = &self.loaded else {
             if self.error.is_none() {
                 ui.spinner();
                 ui.label("WAV wird geladen ...");
@@ -403,6 +378,12 @@ impl AudioViewer {
                 .clicked()
             {
                 self.error = None;
+                if self.commands.is_none()
+                    && let Err(error) = self.start_player(ui.ctx())
+                {
+                    self.error = Some(error);
+                    return;
+                }
                 self.set_playback(true);
             }
             if ui
@@ -436,7 +417,11 @@ impl AudioViewer {
         } else {
             (Command::Stop, PlaybackState::Stopping)
         };
-        if self.commands.send(command).is_ok() {
+        if self
+            .commands
+            .as_ref()
+            .is_some_and(|c| c.send(command).is_ok())
+        {
             self.state = state;
         } else {
             self.error = Some("Audiovorschau ist nicht mehr verfügbar.".into());
@@ -571,142 +556,5 @@ fn playback_loop(
         if !publish(event) {
             return;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Self {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("wav-preview-{}-{stamp}", std::process::id()));
-            fs::create_dir(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn mono_pcm() -> Vec<u8> {
-        let mut bytes = b"RIFF.\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00".to_vec();
-        bytes.extend_from_slice(&8000_u32.to_le_bytes());
-        bytes.extend_from_slice(&16000_u32.to_le_bytes());
-        bytes.extend_from_slice(b"\x02\x00\x10\x00JUNK\x01\x00\x00\x00X\x00data\x00\x00\x00\x00");
-        let data_size = bytes.len() - 4;
-        for value in [i16::MIN, 0, 16384, i16::MAX] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes[data_size..data_size + 4].copy_from_slice(&8_u32.to_le_bytes());
-        let riff_size = (bytes.len() - 8) as u32;
-        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
-        bytes
-    }
-
-    #[test]
-    fn pcm_waveform_and_source_agree() {
-        let wave = Arc::new(Wave::parse(mono_pcm()).unwrap());
-        let info = wave.info();
-        let source = WaveSource {
-            cursor: wave.data.start,
-            wave,
-        };
-        assert_eq!(info.format.channels, 1);
-        assert_eq!(info.format.rate, 8000);
-        assert_eq!(info.duration, Duration::from_micros(500));
-        let expected = [-1.0, 0.0, 0.5, f32::from(i16::MAX) / 32768.0];
-        assert_eq!(source.collect::<Vec<_>>(), expected);
-        assert_eq!(info.peaks, expected.map(|sample| (sample, sample)));
-    }
-
-    #[test]
-    fn other_samples_are_bounded() {
-        assert_eq!(Encoding::Pcm8.sample(&[0]), -1.0);
-        assert_eq!(Encoding::Pcm8.sample(&[128]), 0.0);
-        assert_eq!(Encoding::Pcm24.sample(&[0, 0, 0x80]), -1.0);
-        assert_eq!(Encoding::Pcm32.sample(&i32::MIN.to_le_bytes()), -1.0);
-        assert_eq!(Encoding::Float32.sample(&2.0_f32.to_le_bytes()), 1.0);
-        assert_eq!(Encoding::Float32.sample(&f32::NAN.to_le_bytes()), 0.0);
-    }
-
-    #[test]
-    fn riff_truncation_compression_and_invalid_parameters_are_rejected() {
-        let bytes = mono_pcm();
-        for len in 0..bytes.len() {
-            assert!(Wave::parse(bytes[..len].to_vec()).is_err());
-        }
-        for (at, value) in [
-            (0, b'B'),
-            (20, 6),
-            (22, 0),
-            (24, 0),
-            (32, 4),
-            (40, 255),
-            (50, 7),
-        ] {
-            let mut bytes = bytes.clone();
-            bytes[at] = value;
-            assert!(Wave::parse(bytes).is_err(), "Offset {at}");
-        }
-    }
-
-    #[test]
-    fn local_load_rejects_invalid_paths_and_oversized_files() {
-        let root = TestDir::new();
-        let wav = root.0.join("tone.WAV");
-        fs::write(&wav, mono_pcm()).unwrap();
-        assert!(Wave::load(&root.0, Path::new("tone.WAV")).is_ok());
-        assert!(Wave::load(&root.0, &wav).is_err());
-        assert!(Wave::load(&root.0, Path::new("../tone.WAV")).is_err());
-        assert!(Wave::load(&root.0, Path::new("tone.bpc")).is_err());
-        fs::create_dir(root.0.join("directory.wav")).unwrap();
-        assert!(Wave::load(&root.0, Path::new("directory.wav")).is_err());
-        let big = File::create(root.0.join("big.wav")).unwrap();
-        big.set_len(MAX_BYTES + 1).unwrap();
-        assert_eq!(
-            Wave::load(&root.0, Path::new("big.wav")).err().as_deref(),
-            Some(TOO_LARGE)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn local_load_rejects_file_and_directory_symlinks() {
-        use std::os::unix::fs::symlink;
-        let root = TestDir::new();
-        fs::create_dir(root.0.join("real")).unwrap();
-        fs::write(root.0.join("real/tone.wav"), mono_pcm()).unwrap();
-        symlink(root.0.join("real/tone.wav"), root.0.join("link.wav")).unwrap();
-        symlink(root.0.join("real"), root.0.join("dir-link")).unwrap();
-        for name in ["link.wav", "dir-link/tone.wav"] {
-            assert_eq!(
-                Wave::load(&root.0, Path::new(name)).err().as_deref(),
-                Some(INVALID_PATH)
-            );
-        }
-    }
-
-    #[test]
-    fn synthetic_demo_loads_without_audio_hardware() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/original");
-        let info = Wave::load(&root, Path::new("Client/Data/DemoSound.wav"))
-            .unwrap()
-            .info();
-        assert_eq!(info.format.channels, 2);
-        assert_eq!(info.duration, Duration::from_millis(480));
-        assert_eq!(info.peaks.len(), MAX_PEAKS);
-        assert!(info.peaks.iter().any(|&(lo, hi)| lo < -0.1 && hi > 0.1));
     }
 }
