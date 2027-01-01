@@ -1,0 +1,651 @@
+//! Texturen und Indizes bleiben auf der GPU. Nur neue Posen ändern die Vertices.
+use super::{
+    design as d,
+    model_clips::{Choice, Player, Sample},
+    model_features::Features,
+};
+use eframe::{
+    egui::{self, RichText, Vec2, vec2},
+    egui_glow,
+    glow::{self, HasContext},
+};
+use skysaga_inspector::{
+    bpc_mesh::{Face, MeshData, Model},
+    bpc_motion::Motion,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct Camera {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    shift: Vec2,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: std::f32::consts::PI - 0.55,
+            pitch: 0.31,
+            zoom: 1.,
+            shift: Vec2::ZERO,
+        }
+    }
+}
+
+pub struct Viewer {
+    scene: Arc<Scene>,
+    camera: Camera,
+    textured: bool,
+    light: bool,
+    expected: usize,
+    pub(super) features: Features,
+    player: Player,
+    motion: Option<Motion>,
+    frame: Vec<[f32; 8]>,
+    last: Option<Sample>,
+    fit: ([f32; 3], f32),
+}
+
+impl Viewer {
+    pub fn new(
+        gl: &Arc<glow::Context>,
+        model: Model,
+        choices: Vec<Choice>,
+        features: Features,
+    ) -> Result<Self, String> {
+        let fit = bounds(&model).ok_or("Das Modell hat keine räumliche Ausdehnung.")?;
+        // Dieselbe Kamera für alle Einzelposen, damit auch reine Verschiebungen sichtbar bleiben.
+        let fit = choices
+            .iter()
+            .filter_map(|c| c.pose_fit)
+            .fold(fit, merge_bounds);
+        let scene = Arc::new(Scene::upload(gl, &model, fit)?);
+        let player = Player::new(choices);
+        Ok(Self {
+            scene,
+            camera: Camera::default(),
+            textured: true,
+            light: true,
+            expected: model.expected_parts,
+            player,
+            motion: model.motion,
+            frame: Vec::new(),
+            last: None,
+            fit,
+            features,
+        })
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, library: &super::Library) {
+        let sample = self.player.show(ui);
+        if sample != self.last {
+            match sample {
+                Some(sample) => {
+                    let changed = self
+                        .last
+                        .is_none_or(|old| old.set != sample.set || old.index != sample.index);
+                    if changed && let Some(motion) = self.motion.as_mut() {
+                        self.fit = if sample.duration > 0. {
+                            clip_bounds(motion, sample).unwrap_or(self.scene.fit)
+                        } else {
+                            self.scene.fit
+                        };
+                    }
+                    let frame = self
+                        .motion
+                        .as_mut()
+                        .and_then(|motion| motion.sample(sample.set, sample.index, sample.time));
+                    if let Some(meshes) = frame {
+                        self.scene.update(meshes, self.fit, &mut self.frame);
+                    } else {
+                        self.player.failed = true;
+                        ui.ctx().request_repaint();
+                        self.scene.write(&self.scene.rest);
+                    }
+                }
+                None => self.scene.write(&self.scene.rest),
+            }
+            self.last = sample;
+        }
+        let camera = &mut self.camera;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Einpassen").clicked() {
+                *camera = Camera::default();
+            }
+            if ui.button("Vorne").clicked() {
+                *camera = Camera {
+                    yaw: std::f32::consts::PI,
+                    pitch: 0.,
+                    ..Camera::default()
+                };
+            }
+            if ui.button("Seite").clicked() {
+                *camera = Camera {
+                    yaw: std::f32::consts::FRAC_PI_2,
+                    pitch: 0.,
+                    ..Camera::default()
+                };
+            }
+            if ui.button("Oben").clicked() {
+                *camera = Camera {
+                    yaw: std::f32::consts::PI,
+                    pitch: std::f32::consts::FRAC_PI_2,
+                    ..Camera::default()
+                };
+            }
+            ui.separator();
+            if !self.scene.textures.is_empty() {
+                ui.toggle_value(&mut self.textured, "Texturen");
+            }
+            ui.toggle_value(&mut self.light, "Licht");
+        });
+        let size = vec2(
+            ui.available_width(),
+            (ui.available_height() - 32.).max(100.),
+        );
+        let (_, area) = ui.allocate_space(size);
+        let rect = self.features.show(ui, area, library);
+        let size = rect.size();
+        let response = ui.interact(
+            rect,
+            ui.id().with("model_view"),
+            egui::Sense::click_and_drag(),
+        );
+        let delta = response.drag_delta();
+        if response.dragged_by(egui::PointerButton::Primary) {
+            camera.yaw += delta.x * 0.012;
+            camera.pitch = (camera.pitch + delta.y * 0.012).clamp(-1.571, 1.571);
+        } else if response.dragged() {
+            camera.shift += delta;
+        }
+        if response.double_clicked() {
+            *camera = Camera::default();
+        }
+        if response.hovered() {
+            let scroll = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            camera.zoom = (camera.zoom * (scroll * 0.004).exp()).clamp(0.1, 20.);
+        }
+        response.on_hover_cursor(egui::CursorIcon::Grab);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8., d::CARD);
+        let (scene, cam, textured, light) =
+            (self.scene.clone(), *camera, self.textured, self.light);
+        let visible = self.features.visibility(scene.parts.len());
+        let shown = scene
+            .parts
+            .iter()
+            .zip(&visible)
+            .filter(|(_, v)| **v)
+            .flat_map(|(p, _)| p);
+        let triangles = shown.clone().map(|p| p.count as usize / 3).sum::<usize>();
+        let textures = shown
+            .flat_map(|p| {
+                p.texture
+                    .into_iter()
+                    .chain(p.face.and_then(|f| f.eye).into_iter().flatten())
+                    .chain(p.face.and_then(|f| f.environment))
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_, _| {
+                scene.paint(size, cam, textured, light, &visible)
+            })),
+        });
+        let font = egui::FontId::proportional(13.);
+        let count = self.scene.parts.len();
+        let geometry = format!("{triangles} Dreiecke");
+        let info = format!(
+            "{}   ·   {}   ·   {} %",
+            geometry,
+            match textures {
+                0 => "Ohne Farbtextur".to_owned(),
+                1 => "1 Textur".to_owned(),
+                n => format!("{n} Texturen"),
+            },
+            (camera.zoom * 100.).round()
+        );
+        painter.text(
+            rect.left_top() + vec2(14., 12.),
+            egui::Align2::LEFT_TOP,
+            info,
+            font.clone(),
+            d::TEXT,
+        );
+        if count < self.expected {
+            painter.text(
+                rect.left_top() + vec2(14., 32.),
+                egui::Align2::LEFT_TOP,
+                format!("{count} von {} Teilen geladen", self.expected),
+                font,
+                d::AMBER,
+            );
+        }
+        ui.label(
+            RichText::new(
+                "Ziehen zum Drehen   ·   Mausrad zum Zoomen   ·   Rechts ziehen zum Verschieben",
+            )
+            .size(13.)
+            .color(d::MUTED),
+        );
+    }
+}
+
+fn bounds(model: &Model) -> Option<([f32; 3], f32)> {
+    fit_vertices(
+        model
+            .parts
+            .iter()
+            .flat_map(|p| p.mesh.indices.iter().map(|&i| p.mesh.positions[i as usize])),
+    )
+}
+
+/// Eine gemeinsame Kameraposition für den gesamten Clip. So bleibt
+/// beispielsweise der Deckel einer Truhe auch beim Öffnen im Bild.
+fn clip_bounds(motion: &mut Motion, sample: Sample) -> Option<([f32; 3], f32)> {
+    let mut bounds: Option<([f32; 3], f32)> = None;
+    for t in [0., 1., 0.5, 0.25, 0.75] {
+        let meshes = motion.sample(sample.set, sample.index, t * sample.duration)?;
+        let Some((c, r)) = fit_vertices(
+            meshes
+                .iter()
+                .flat_map(|mesh| mesh.positions.iter().copied()),
+        ) else {
+            continue;
+        };
+        bounds = Some(bounds.map_or((c, r), |prev| merge_bounds(prev, (c, r))));
+    }
+    bounds
+}
+
+pub(super) type Fit = ([f32; 3], f32);
+
+fn merge_bounds((a, s): Fit, (c, r): Fit) -> Fit {
+    let d = (0..3).map(|j| (a[j] - c[j]).powi(2)).sum::<f32>().sqrt();
+    if d + r <= s {
+        (a, s)
+    } else if d + s <= r {
+        (c, r)
+    } else {
+        let radius = (s + r + d) / 2.;
+        (
+            std::array::from_fn(|j| a[j] + (c[j] - a[j]) * (radius - s) / d),
+            radius,
+        )
+    }
+}
+
+pub(super) fn fit_vertices(vertices: impl Iterator<Item = [f32; 3]> + Clone) -> Option<Fit> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for p in vertices.clone() {
+        for j in 0..3 {
+            min[j] = min[j].min(p[j]);
+            max[j] = max[j].max(p[j]);
+        }
+    }
+    let center = std::array::from_fn(|j| (min[j] + max[j]) * 0.5);
+    let radius = vertices
+        .map(|p| (0..3).map(|j| (p[j] - center[j]).powi(2)).sum::<f32>())
+        .fold(0., f32::max)
+        .sqrt();
+    (radius.is_finite() && radius > 0.).then_some((center, radius))
+}
+
+struct Draw {
+    face: Option<Face>,
+    first: i32,
+    count: i32,
+    texture: Option<usize>,
+    cutout: bool,
+}
+struct Scene {
+    rest: Vec<[f32; 8]>,
+    fit: ([f32; 3], f32),
+    gl: Arc<glow::Context>,
+    program: glow::Program,
+    vao: glow::VertexArray,
+    buffers: Vec<glow::Buffer>,
+    textures: Vec<glow::Texture>,
+    parts: Vec<Vec<Draw>>,
+}
+
+// Der Viewer lebt im eframe-Fenster. Alle Glow-Aufrufe erfolgen auf dem
+// UI-Thread mit dessen aktuellem OpenGL-Kontext, auch beim Modellwechsel.
+impl Drop for Scene {
+    fn drop(&mut self) {
+        unsafe {
+            for &t in &self.textures {
+                self.gl.delete_texture(t);
+            }
+            for &b in &self.buffers {
+                self.gl.delete_buffer(b);
+            }
+            self.gl.delete_vertex_array(self.vao);
+            self.gl.delete_program(self.program);
+        }
+    }
+}
+
+impl Scene {
+    fn upload(
+        gl: &Arc<glow::Context>,
+        model: &Model,
+        fit: ([f32; 3], f32),
+    ) -> Result<Self, String> {
+        let (center, radius) = fit;
+        let mut vertices = Vec::<[f32; 8]>::new();
+        let mut indices = Vec::<u32>::new();
+        let mut parts = Vec::new();
+        for p in &model.parts {
+            let base = vertices.len() as u32;
+            for (i, pos) in p.mesh.positions.iter().enumerate() {
+                let [x, y, z] = std::array::from_fn(|j| (pos[j] - center[j]) / radius);
+                let [a, b, c] = p.mesh.normals.get(i).copied().unwrap_or_default();
+                let [u, v] = p.mesh.uvs.get(i).copied().unwrap_or_default();
+                vertices.push([x, y, z, a, b, c, u, v]);
+            }
+            let mut draws = Vec::with_capacity(p.surfaces.len());
+            for surface in &p.surfaces {
+                let first = (indices.len() + surface.start) * std::mem::size_of::<u32>();
+                draws.push(Draw {
+                    face: surface.face,
+                    first: i32::try_from(first).map_err(|_| "Indexpuffer zu groß")?,
+                    count: i32::try_from(surface.count).map_err(|_| "Zu viele Dreiecke")?,
+                    texture: surface.texture,
+                    cutout: surface.cutout,
+                });
+            }
+            parts.push(draws);
+            indices.extend(p.mesh.indices.iter().map(|&i| i + base));
+        }
+        // Die Eingaben wurden auf endliche Werte, Dimensionen und Indizes geprüft.
+        unsafe {
+            let program = compile(gl)?;
+            let vao = gl
+                .create_vertex_array()
+                .inspect_err(|_| gl.delete_program(program))?;
+            let mut scene = Self {
+                rest: Vec::new(),
+                fit,
+                gl: gl.clone(),
+                program,
+                vao,
+                buffers: vec![],
+                textures: vec![],
+                parts,
+            };
+            gl.bind_vertex_array(Some(vao));
+            for (target, bytes) in [
+                (glow::ARRAY_BUFFER, bytemuck::cast_slice(&vertices)),
+                (glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&indices)),
+            ] {
+                let b = gl.create_buffer()?;
+                scene.buffers.push(b);
+                gl.bind_buffer(target, Some(b));
+                gl.buffer_data_u8_slice(
+                    target,
+                    bytes,
+                    if target == glow::ARRAY_BUFFER && model.motion.is_some() {
+                        glow::DYNAMIC_DRAW
+                    } else {
+                        glow::STATIC_DRAW
+                    },
+                );
+            }
+            for (i, n, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] {
+                gl.enable_vertex_attrib_array(i);
+                gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, offset);
+            }
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
+            for t in &model.textures {
+                let texture = gl.create_texture()?;
+                scene.textures.push(texture);
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    t.width as i32,
+                    t.height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&t.rgba)),
+                );
+                for (key, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::REPEAT),
+                    (glow::TEXTURE_WRAP_T, glow::REPEAT),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, key, value as i32);
+                }
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            scene.rest = vertices;
+            Ok(scene)
+        }
+    }
+    fn write(&self, vertices: &[[f32; 8]]) {
+        // Der erste Puffer ist der Vertexpuffer. Der Indexpuffer bleibt gleich.
+        unsafe {
+            self.gl
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.buffers[0]));
+            self.gl
+                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck::cast_slice(vertices));
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+    fn update(
+        &self,
+        meshes: &[MeshData],
+        (center, radius): ([f32; 3], f32),
+        frame: &mut Vec<[f32; 8]>,
+    ) {
+        if frame.is_empty() {
+            frame.extend_from_slice(&self.rest);
+        }
+        let mut it = frame.iter_mut();
+        for mesh in meshes {
+            for (i, position) in mesh.positions.iter().enumerate() {
+                let Some(vertex) = it.next() else { return };
+                for j in 0..3 {
+                    vertex[j] = (position[j] - center[j]) / radius;
+                }
+                if let Some(normal) = mesh.normals.get(i) {
+                    vertex[3..6].copy_from_slice(normal);
+                }
+            }
+        }
+        self.write(frame);
+    }
+    fn paint(&self, size: Vec2, cam: Camera, textured: bool, light: bool, visible: &[bool]) {
+        // egui_glow setzt Viewport und Scissor vor dem Callback und stellt
+        // seine Zeichenparameter danach wieder her.
+        let gl = &self.gl;
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            let uniform = |name| gl.get_uniform_location(self.program, name);
+            let scale = cam.zoom * size.min_elem() * 0.88;
+            gl.uniform_4_f32(
+                uniform("camera").as_ref(),
+                cam.yaw,
+                cam.pitch,
+                scale / size.x,
+                scale / size.y,
+            );
+            gl.uniform_2_f32(
+                uniform("pan").as_ref(),
+                2. * cam.shift.x / size.x,
+                -2. * cam.shift.y / size.y,
+            );
+            gl.uniform_1_i32(uniform("lit").as_ref(), light as i32);
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_i32(uniform("albedo").as_ref(), 0);
+            gl.uniform_1_i32(uniform("shapeMask").as_ref(), 1);
+            gl.uniform_1_i32(uniform("iris").as_ref(), 2);
+            gl.uniform_1_i32(uniform("eyeEnv").as_ref(), 3);
+            let atlas = uniform("atlas");
+            let eye = uniform("useEye");
+            for p in self
+                .parts
+                .iter()
+                .zip(visible)
+                .filter(|(_, show)| **show)
+                .flat_map(|(draws, _)| draws)
+            {
+                let texture = p.texture.map(|i| self.textures[i]);
+                gl.bind_texture(glow::TEXTURE_2D, texture);
+                gl.uniform_1_i32(
+                    uniform("useTexture").as_ref(),
+                    (textured && texture.is_some()) as i32,
+                );
+                let face = p.face.filter(|_| textured && texture.is_some());
+                let [x, y, size] = face.map_or([0., 0., 0.], |f| f.cell);
+                gl.uniform_4_f32(
+                    atlas.as_ref(),
+                    x,
+                    y,
+                    size,
+                    face.map_or(0.5, |f| f.threshold),
+                );
+                let layers = face.and_then(|f| f.eye);
+                gl.uniform_1_i32(eye.as_ref(), layers.is_some() as i32);
+                let reflection = face.and_then(|f| f.environment);
+                gl.uniform_1_i32(
+                    uniform("useReflection").as_ref(),
+                    reflection.is_some() as i32,
+                );
+                if let Some([mask, iris]) = layers {
+                    if let Some(env) = reflection {
+                        gl.active_texture(glow::TEXTURE3);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[env]));
+                    }
+                    for (unit, id) in [(glow::TEXTURE1, mask), (glow::TEXTURE2, iris)] {
+                        gl.active_texture(unit);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[id]));
+                    }
+                    gl.active_texture(glow::TEXTURE0);
+                }
+                gl.uniform_1_i32(uniform("cutout").as_ref(), p.cutout as i32);
+                gl.draw_elements(glow::TRIANGLES, p.count, glow::UNSIGNED_INT, p.first);
+            }
+            for unit in [
+                glow::TEXTURE3,
+                glow::TEXTURE2,
+                glow::TEXTURE1,
+                glow::TEXTURE0,
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            gl.bind_vertex_array(None);
+            gl.disable(glow::DEPTH_TEST);
+        }
+    }
+}
+
+fn compile(gl: &glow::Context) -> Result<glow::Program, String> {
+    let version = if gl.version().is_embedded {
+        "#version 300 es\nprecision highp float;\n"
+    } else {
+        "#version 330 core\n"
+    };
+    unsafe {
+        let program = gl.create_program()?;
+        for (kind, source) in [
+            (glow::VERTEX_SHADER, VERTEX),
+            (glow::FRAGMENT_SHADER, FRAGMENT),
+        ] {
+            let shader = gl
+                .create_shader(kind)
+                .inspect_err(|_| gl.delete_program(program))?;
+            gl.shader_source(shader, &format!("{version}{source}"));
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                let error = gl.get_shader_info_log(shader);
+                gl.delete_shader(shader);
+                gl.delete_program(program);
+                return Err(error);
+            }
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            let error = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(error);
+        }
+        Ok(program)
+    }
+}
+
+const VERTEX: &str = r#"
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+layout(location=2) in vec2 uv0;
+uniform vec4 camera;
+uniform vec2 pan;
+out vec3 pos;
+out vec3 norm;
+out vec2 uv;
+vec3 rotate(vec3 v) {
+    vec2 s=sin(camera.xy), c=cos(camera.xy);
+    float z=c.x*v.z-s.x*v.x;
+    return vec3(c.x*v.x+s.x*v.z, c.y*v.y-s.y*z, s.y*v.y+c.y*z);
+}
+void main() {
+    pos=rotate(position);
+    norm=rotate(normal);
+    uv=uv0;
+    float w=1.0-pos.z*0.25;
+    gl_Position=vec4(pos.xy*camera.zw+pan*w,-pos.z*0.6,w);
+}
+"#;
+
+const FRAGMENT: &str = r#"
+in vec3 pos;
+in vec3 norm;
+in vec2 uv;
+uniform sampler2D albedo;
+uniform sampler2D shapeMask;
+uniform sampler2D iris;
+uniform sampler2D eyeEnv;
+uniform bool useReflection;
+uniform vec4 atlas;
+uniform bool useEye;
+uniform bool useTexture;
+uniform bool lit;
+uniform bool cutout;
+out vec4 color;
+void main() {
+    vec3 n=dot(norm,norm)>0.001 ? norm : cross(dFdx(pos),dFdy(pos));
+    n=dot(n,n)>1e-18 ? normalize(n) : vec3(0.,0.,1.);
+    if(n.z<0.0) n=-n;
+    vec2 sampleUV=atlas.z>0.0 ? atlas.xy+clamp(uv,0.0,1.0)*atlas.z : uv;
+    vec4 texel=useTexture ? texture(albedo,sampleUV) : vec4(0.72,0.79,0.85,1.0);
+    vec3 base=texel.rgb;
+    if(useEye) {
+        float mask=texture(shapeMask,sampleUV).r;
+        vec4 pupil=texture(iris,clamp(uv,0.0,1.0));
+        vec3 reflection=useReflection ? texture(eyeEnv,uv).rgb : vec3(0.0);
+        if(mask<atlas.w) discard;
+        base=mix(base,pupil.rgb,pupil.a*texel.a)+reflection*texel.a;
+    } else if(cutout && texel.a<atlas.w) discard;
+    float key=max(0.0,dot(n,normalize(vec3(-0.4,0.7,0.6))));
+    float shade=useTexture ? 0.78+0.29*key : 0.54+0.55*key;
+    color=vec4(base*(lit ? shade : 1.0),1.0);
+}
+"#;

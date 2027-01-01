@@ -43,6 +43,7 @@ impl Table {
 pub(super) fn load(
     catalog: &mut Catalog,
     root: &Path,
+    features: &mut model_features::Features,
 ) -> HashMap<String, Option<(String, Provenance)>> {
     const GEO_TABLES: &[(&str, Table)] = &[
         ("JobChallenges", Table::BundleQuest),
@@ -82,6 +83,7 @@ pub(super) fn load(
         ),
     ];
     let mut meshes = HashMap::new();
+    let mut model_keys = model_text_keys::Keys::default();
     for &(kind, path, tables) in SOURCES {
         let origin = source(kind, path, Some(REFERENCE_BUILD));
         let mut json = match read_json(root, path) {
@@ -123,6 +125,9 @@ pub(super) fn load(
                     .or_insert(link);
             }
             media::load_geo(catalog, &origin, &mut json);
+            model_keys.read(&json, &meshes);
+            features.read(&json, &origin);
+            creature_icons::link(&mut catalog.assets, &origin, &json, &meshes);
         }
         for &(name, table) in tables {
             let prefix = if name.is_empty() {
@@ -166,6 +171,7 @@ pub(super) fn load(
             }
         }
     }
+    model_keys.link(&mut catalog.assets, &meshes);
     meshes
 }
 

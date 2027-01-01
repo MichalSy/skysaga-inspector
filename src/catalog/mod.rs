@@ -1,7 +1,21 @@
 use crate::*;
 use std::{collections::HashMap, fs, io::Read, path::PathBuf};
 
+mod creature_icons;
 mod media;
+mod model_animations;
+mod model_characters;
+mod model_components;
+mod model_entities;
+mod model_faces;
+mod model_features;
+mod model_mounts;
+mod model_points;
+mod model_sockets;
+mod model_styles;
+mod model_text_keys;
+mod model_tribes;
+mod models;
 mod tables;
 mod texture_keys;
 
@@ -25,6 +39,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
     inventory_bpc_assets(&mut catalog, &original);
     inventory_bpc_ui(&mut catalog, &original);
     let mut meshes = HashMap::new();
+    let mut features = model_features::Features::default();
     if let Some(path) = reference {
         match root(path) {
             Ok(path) if catalog.build.is_none_or(|build| build == REFERENCE_BUILD) => {
@@ -35,7 +50,7 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
                         "Originalbuild unbekannt; Referenzen gehören separat zu Build 36731",
                     );
                 }
-                meshes = tables::load(&mut catalog, &path);
+                meshes = tables::load(&mut catalog, &path, &mut features);
                 media::load(&mut catalog, &path);
             }
             Ok(_) => note(
@@ -50,11 +65,13 @@ pub(super) fn build(original: &Path, reference: Option<&Path>) -> io::Result<Cat
             ),
         }
     }
-    inventory_bpc_meshes(&mut catalog, &original);
+    models::link(&mut catalog.assets, &meshes);
+    models::inventory(&mut catalog, &original, &mut features);
     catalog
         .assets
         .sort_by(|a, b| (a.kind, &a.key, &a.id).cmp(&(b.kind, &b.key, &b.id)));
     resolve(&mut catalog.assets);
+    features.link(&mut catalog.assets, &meshes);
     texture_keys::apply(&mut catalog.assets, &meshes);
     Ok(catalog)
 }
@@ -243,304 +260,6 @@ fn manifest_name(names: &[u8], offset: i32) -> Option<&str> {
     (!text.trim().is_empty() && !text.chars().any(char::is_control)).then_some(text)
 }
 
-fn inventory_bpc_meshes(catalog: &mut Catalog, original: &Path) {
-    const DIFFUSE_MAP: u32 = 2853631434;
-    let mut textures = HashMap::<u64, Option<usize>>::new();
-    for (i, asset) in catalog
-        .assets
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.kind == AssetKind::BpcTexture)
-    {
-        if let Some(id) = asset
-            .data
-            .as_ref()
-            .and_then(|d| d.get("resource_id"))
-            .and_then(Value::as_str)
-            .and_then(|id| u64::from_str_radix(id, 16).ok())
-        {
-            textures
-                .entry(id)
-                .and_modify(|old| *old = None)
-                .or_insert(Some(i));
-        }
-    }
-    let mut crc_names = HashMap::<u64, String>::new();
-    for asset in catalog.assets.iter().filter(|a| a.kind == AssetKind::Model) {
-        let key = asset.key.to_lowercase();
-        crc_names.insert(
-            crate::bpc_crc::crc32(key.as_bytes(), 0) as u64,
-            asset.key.clone(),
-        );
-        crc_names.insert(crate::bpc_crc::crc64(key.as_bytes(), 0), asset.key.clone());
-    }
-    let banks: Vec<String> = catalog
-        .assets
-        .iter()
-        .filter(|a| a.kind == AssetKind::Container)
-        .map(|a| a.source.path.clone())
-        .collect();
-    type Pack = bpc::Archive<std::io::BufReader<std::fs::File>>;
-    let mut cache: Vec<Option<Pack>> = Vec::new();
-    let mut bank_index: HashMap<String, usize> = HashMap::new();
-    for (i, path) in banks.iter().enumerate() {
-        bank_index.insert(path.clone(), i);
-        cache.push(bpc::Archive::open(&original.join(path)).ok());
-    }
-    fn read_from(
-        cache: &mut [Option<Pack>],
-        bank_index: &HashMap<String, usize>,
-        path: &String,
-        row: usize,
-    ) -> Option<Vec<u8>> {
-        let idx = *bank_index.get(path.as_str())?;
-        let pack = cache[idx].as_mut()?;
-        pack.read_payload(row).ok()
-    }
-    let mut locations = HashMap::<u64, (String, usize, u8)>::new();
-    for (i, path) in banks.iter().enumerate() {
-        let Some(pack) = cache[i].as_ref() else {
-            continue;
-        };
-        for row in 0..pack.entries.len() {
-            let entry = pack.entries[row];
-            if !entry.flags_known() {
-                continue;
-            }
-            locations
-                .entry(entry.resource_id)
-                .or_insert((path.clone(), row, entry.kind()));
-        }
-    }
-    let mut parsed = Vec::new();
-    for (i, path) in banks.iter().enumerate() {
-        let Some(pack) = cache[i].as_ref() else {
-            continue;
-        };
-        let manifest_rows: Vec<_> = pack
-            .entries
-            .iter()
-            .filter(|e| e.kind() == 42 && e.flags_known() && e.unpacked_size <= 2 * 1024 * 1024)
-            .map(|e| e.row)
-            .collect();
-        let rows: Vec<usize> = (0..pack.entries.len())
-            .filter(|row| {
-                let e = pack.entries[*row];
-                e.kind() == 1 && e.flags_known() && e.unpacked_size <= 32 * 1024 * 1024
-            })
-            .collect();
-        let row_info: Vec<(usize, u64, i32)> = rows
-            .iter()
-            .map(|&r| (r, pack.entries[r].resource_id, pack.entries[r].name_offset))
-            .collect();
-        let names = match manifest_rows.as_slice() {
-            [row] => read_from(&mut cache, &bank_index, path, *row),
-            _ => None,
-        };
-        for (ri, &row) in rows.iter().enumerate() {
-            let Some(payload) = read_from(&mut cache, &bank_index, path, row) else {
-                continue;
-            };
-            let Some(meshes) = bpc_mesh::parse_actor(&payload) else {
-                continue;
-            };
-            let Some(mesh) = meshes
-                .iter()
-                .find(|m| m.lod == 0 && m.material == 0)
-                .or_else(|| meshes.first())
-                .copied()
-            else {
-                continue;
-            };
-            let (_, resource_id, name_offset) = row_info[ri];
-            let name = names
-                .as_deref()
-                .and_then(|names| manifest_name(names, name_offset))
-                .map(str::to_owned)
-                .or_else(|| crc_names.get(&resource_id).cloned())
-                .or_else(|| bpc_mesh::actor_name(&payload));
-            let Some(name) = name else {
-                continue;
-            };
-            let Some((vpath, vrow, _)) = locations.get(&mesh.vertex_buffer).cloned() else {
-                continue;
-            };
-            let Some((ipath, irow, _)) = locations.get(&mesh.index_buffer).cloned() else {
-                continue;
-            };
-            let Some(vpayload) = read_from(&mut cache, &bank_index, &vpath, vrow) else {
-                continue;
-            };
-            let Some(buffer) = bpc_mesh::parse_vertex_buffer(&vpayload) else {
-                continue;
-            };
-            let Some((fpath, frow, _)) = locations.get(&buffer.format_hash).cloned() else {
-                continue;
-            };
-            let Some(fpayload) = read_from(&mut cache, &bank_index, &fpath, frow) else {
-                continue;
-            };
-            let Some(format) = bpc_mesh::parse_vertex_format(&fpayload) else {
-                continue;
-            };
-            let Some(ipayload) = read_from(&mut cache, &bank_index, &ipath, irow) else {
-                continue;
-            };
-            let Some(indices) = bpc_mesh::parse_index_buffer(&ipayload) else {
-                continue;
-            };
-            let Some(data) = bpc_mesh::build_mesh(&buffer, &format, &indices) else {
-                continue;
-            };
-            let mut texture_files = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            'outer: for w in (0..payload.len().saturating_sub(8)).step_by(4) {
-                let Ok(bytes) = payload[w..w + 8].try_into() else {
-                    break;
-                };
-                let id = u64::from_le_bytes(bytes);
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some((_mpath0, _mrow0, kind)) = locations.get(&id).cloned() else {
-                    continue;
-                };
-                if kind != 36 {
-                    continue;
-                }
-                let Some((mpath, mrow, _)) = locations.get(&id).cloned() else {
-                    continue;
-                };
-                let Some(apayload) = read_from(&mut cache, &bank_index, &mpath, mrow) else {
-                    continue;
-                };
-                let Some((_, sets)) = bpc_mesh::parse_material_appearance(&apayload) else {
-                    continue;
-                };
-                for (hash, set_kind) in sets {
-                    if set_kind != DIFFUSE_MAP {
-                        continue;
-                    }
-                    let Some((tpath, trow, _)) = locations.get(&hash).cloned() else {
-                        continue;
-                    };
-                    let Some(Some(asset_i)) = textures.get(&hash).copied() else {
-                        continue;
-                    };
-                    texture_files.push((tpath, trow, hash, asset_i));
-                    if texture_files.len() >= 4 {
-                        break 'outer;
-                    }
-                }
-            }
-            if texture_files.is_empty() {
-                let rest = name.strip_prefix("o_").unwrap_or(name.as_str());
-                for cand in [format!("t_{rest}_c"), format!("t_{rest}")] {
-                    let key = cand.to_lowercase();
-                    let c32 = crate::bpc_crc::crc32(key.as_bytes(), 0) as u64;
-                    let c64 = crate::bpc_crc::crc64(key.as_bytes(), 0);
-                    for id in [c32, c64] {
-                        let Some((tpath, trow, _)) = locations.get(&id).cloned() else {
-                            continue;
-                        };
-                        let Some(Some(asset_i)) = textures.get(&id).copied() else {
-                            continue;
-                        };
-                        texture_files.push((tpath, trow, id, asset_i));
-                        break;
-                    }
-                    if !texture_files.is_empty() {
-                        break;
-                    }
-                }
-            }
-            parsed.push((
-                name,
-                path.clone(),
-                row,
-                data,
-                texture_files,
-                vpath,
-                vrow,
-                fpath,
-                frow,
-                ipath,
-                irow,
-            ));
-        }
-    }
-    let mut counts = HashMap::<String, usize>::new();
-    for entry in &parsed {
-        *counts.entry(entry.0.clone()).or_insert(0) += 1;
-    }
-    for (name, path, row, data, texture_files, vpath, vrow, fpath, frow, ipath, irow) in parsed {
-        if counts[&name] != 1 {
-            continue;
-        }
-        let target = catalog
-            .assets
-            .iter()
-            .position(|a| a.kind == AssetKind::Model && a.key == name);
-        let mut refs = Vec::new();
-        let mut texture_json = Vec::new();
-        for (n, (tpath, trow, hash, asset_i)) in texture_files.into_iter().enumerate() {
-            let pointer = format!("/entries/{row}/mesh/textures/{n}");
-            refs.push(Reference {
-                pointer: pointer.clone(),
-                source: Provenance {
-                    pointer: Some(pointer.clone()),
-                    ..source(SourceKind::Original, &path, catalog.build)
-                },
-                target_kind: AssetKind::BpcTexture,
-                target_key: catalog.assets[asset_i].key.clone(),
-                status: ReferenceStatus::Resolved,
-                target_ids: vec![catalog.assets[asset_i].id.clone()],
-                evidence: Some(ReferenceEvidence::MeshTextureId),
-            });
-            texture_json.push(serde_json::json!({
-                "path": tpath,
-                "row": trow,
-                "resource_id": format!("{hash:016X}"),
-            }));
-        }
-        let model_data = serde_json::json!({
-            "mesh": {"path": path, "row": row},
-            "vertex": {"path": vpath, "row": vrow},
-            "index": {"path": ipath, "row": irow},
-            "format": {"path": fpath, "row": frow},
-            "vertices": data.positions.len(),
-            "triangles": data.indices.len() / 3,
-            "textures": texture_json,
-        });
-        match target {
-            Some(i) => {
-                if let Some(data) = catalog.assets[i]
-                    .data
-                    .as_mut()
-                    .and_then(Value::as_object_mut)
-                {
-                    if let Some(obj) = model_data.as_object() {
-                        for (key, value) in obj {
-                            data.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
-                catalog.assets[i].references.extend(refs);
-            }
-            None => catalog.assets.push(Asset {
-                id: format!("bpc-mesh:{path}:{row}"),
-                key: name.clone(),
-                name: name.clone(),
-                kind: AssetKind::Model,
-                status: AssetStatus::Metadata,
-                source: source(SourceKind::Original, &path, catalog.build),
-                data: Some(model_data),
-                references: refs,
-                size_bytes: None,
-            }),
-        }
-    }
-}
 fn root(path: &Path) -> io::Result<PathBuf> {
     let absolute = path.canonicalize()?;
     if !absolute.metadata()?.is_dir() {

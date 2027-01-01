@@ -6,6 +6,16 @@ mod design;
 mod image_library;
 #[path = "inspector/media_view.rs"]
 mod media_view;
+#[path = "inspector/model_clips.rs"]
+mod model_clips;
+#[path = "inspector/model_features.rs"]
+mod model_features;
+#[path = "inspector/model_names.rs"]
+mod model_names;
+#[path = "inspector/model_tree.rs"]
+mod model_tree;
+#[path = "inspector/model_view.rs"]
+mod model_view;
 #[path = "inspector/original_text.rs"]
 mod original_text;
 #[path = "inspector/preview.rs"]
@@ -86,11 +96,23 @@ impl Group {
             Self::Entities => asset.kind == K::Entity,
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image || asset.kind == K::BpcTexture,
-            Self::Models => matches!(asset.kind, K::Model | K::Animation),
+            Self::Models => has_mesh(asset) && !is_points(asset),
             Self::Interface => matches!(asset.kind, K::UiStyle | K::UiLayout),
             Self::Sounds => wav || matches!(asset.kind, K::AudioBank | K::AudioEvent),
         }
     }
+}
+
+fn is_points(a: &Asset) -> bool {
+    a.kind == K::Model && a.data.as_ref().is_some_and(|d| d["point_cloud"] == true)
+}
+
+fn has_mesh(a: &Asset) -> bool {
+    a.kind == K::Model
+        && a.data
+            .as_ref()
+            .and_then(|d| d["parts"].as_array())
+            .is_some_and(|p| !p.is_empty())
 }
 
 fn loose_wav(a: &Asset) -> bool {
@@ -137,6 +159,9 @@ fn optional_path(text: &str) -> Option<&Path> {
 struct Library {
     catalog: Catalog,
     by_id: HashMap<String, usize>,
+    model_icons: HashMap<usize, usize>,
+    model_names: HashMap<usize, Vec<String>>,
+    model_index: model_tree::Index,
     search_text: Vec<String>,
     titles: Vec<String>,
     counts: [usize; Group::ALL.len()],
@@ -292,22 +317,31 @@ impl Library {
             .filter(|a| a.kind == K::Quest && a.source.kind == SourceKind::ReferenceBundle)
             .map(|a| a.key.as_str())
             .collect();
+        let model_index = model_tree::Index::build(&catalog.assets);
         let mut listed = Vec::new();
         let mut by_id = HashMap::new();
         let mut counts = [0; Group::ALL.len()];
         for (i, a) in catalog.assets.iter().enumerate() {
             by_id.insert(a.id.clone(), i);
-            let show = a.kind != K::Quest
-                || a.source.kind != SourceKind::ReferenceDerived
-                || !bundled_quests.contains(a.key.as_str());
+            let show = match a.kind {
+                K::Model => Group::Models.matches(a) && model_index.parent(i).is_none(),
+                K::Quest => {
+                    a.source.kind != SourceKind::ReferenceDerived
+                        || !bundled_quests.contains(a.key.as_str())
+                }
+                _ => true,
+            };
             listed.push(show);
             for (j, group) in Group::ALL.into_iter().enumerate() {
                 counts[j] += usize::from(show && group.matches(a));
             }
         }
         let mut library = Self {
+            model_index,
             catalog,
             by_id,
+            model_icons: HashMap::new(),
+            model_names: HashMap::new(),
             search_text: Vec::new(),
             titles: Vec::new(),
             counts,
@@ -319,6 +353,7 @@ impl Library {
             translation_error,
             paths,
         };
+        library.model_icons = model_names::icons(&library);
         library.update_language(language);
         Ok(library)
     }
@@ -390,6 +425,8 @@ impl Library {
             self.titles.push(title);
             self.content.push(view);
         }
+        self.model_names = model_names::apply(self);
+        self.model_index.add_search_terms(&mut self.search_text);
     }
 }
 
@@ -407,7 +444,11 @@ enum PictureOrigin {
 }
 type ImageResult = Result<Option<(preview::Preview, PictureOrigin)>, String>;
 type ImageJob = Receiver<ImageResult>;
-type MeshLoad = (String, media_view::MeshView);
+type MeshLoad = Option<(
+    skysaga_inspector::bpc_mesh::Model,
+    Vec<model_clips::Choice>,
+    model_features::Features,
+)>;
 
 #[derive(Default)]
 struct Inspector {
@@ -418,7 +459,8 @@ struct Inspector {
     picture_job: Option<ImageJob>,
     picture: Option<Picture>,
     mesh_job: Option<Receiver<MeshLoad>>,
-    mesh: Option<MeshLoad>,
+    requested_feature: Option<usize>,
+    mesh: Option<model_view::Viewer>,
     picture_filter: image_library::Filter,
     thumbnails: image_library::Thumbnails,
     audio: Option<audio::AudioViewer>,
@@ -426,6 +468,7 @@ struct Inspector {
     preview_error: Option<String>,
     query: String,
     quest_category: Option<String>,
+    tree: model_tree::Tree,
     text_keys_only: bool,
     group: Group,
     tab: Tab,
@@ -454,7 +497,7 @@ impl Inspector {
         });
     }
 
-    fn receive(&mut self, ctx: &egui::Context) {
+    fn receive(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if let Some(rx) = &self.build_job {
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
@@ -496,7 +539,10 @@ impl Inspector {
                             .selected
                             .and_then(|i| self.library.as_ref()?.catalog.assets.get(i))
                             .map(|a| a.id.clone());
+                        self.tree.reset(&library.model_index);
                         self.library = Some(library);
+                        self.mesh = None;
+                        self.mesh_job = None;
                         self.thumbnails = image_library::Thumbnails::default();
                         self.selected = None;
                         self.audio = None;
@@ -515,19 +561,18 @@ impl Inspector {
                         }
                         let choice = old
                             .as_ref()
-                            .and_then(|id| self.library.as_ref()?.by_id.get(id))
-                            .copied()
+                            .and_then(|id| {
+                                let lib = self.library.as_ref()?;
+                                let &index = lib.by_id.get(id)?;
+                                lib.listed[index].then_some(index)
+                            })
                             .or_else(|| self.preselect_index())
                             .or_else(|| self.library.as_ref().and_then(|l| self.visible.iter().copied().find(|&i| {
                                 matches!(&l.content[i],Some(Content::Quest(q)) if q.objective.is_some() && q.rewards.iter().any(|r|r.kind==K::Item && r.target_id.is_some()))
                             })))
                             .or_else(|| self.visible.first().copied());
                         if let Some(i) = choice {
-                            self.scroll_offset = self
-                                .visible
-                                .iter()
-                                .position(|&index| index == i)
-                                .map(|row| ROW * row as f32);
+                            self.reveal(i);
                             self.select(i, false, ctx);
                         }
                     }
@@ -565,14 +610,24 @@ impl Inspector {
             }
         }
         if let Some(rx) = &self.mesh_job {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
+            let model = match rx.try_recv() {
+                Ok(model) => model,
                 Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => return,
             };
-            if let Some(result) = result {
-                self.mesh_job = None;
-                self.mesh = Some(result);
+            self.mesh_job = None;
+            let load = || {
+                let (model, choices, mut features) =
+                    model.ok_or("Geometrie nicht lesbar. Bitte die Quellen neu laden.")?;
+                let gl = frame.gl().ok_or("Kein OpenGL-Kontext verfügbar.")?;
+                if let Some(part) = self.requested_feature {
+                    features.select(part);
+                }
+                model_view::Viewer::new(gl, model, choices, features)
+            };
+            match load() {
+                Ok(view) => self.mesh = Some(view),
+                Err(message) => self.preview_error = Some(message),
             }
         }
     }
@@ -580,10 +635,27 @@ impl Inspector {
     fn preselect_index(&self) -> Option<usize> {
         let key = self.preselect.as_deref()?;
         let library = self.library.as_ref()?;
-        self.visible.iter().copied().find(|&i| {
-            library.titles.get(i).is_some_and(|t| t == key)
-                || library.catalog.assets.get(i).is_some_and(|a| a.key == key)
-        })
+        self.visible
+            .iter()
+            .copied()
+            .find(|&i| {
+                library.titles.get(i).is_some_and(|t| t == key)
+                    || library.catalog.assets.get(i).is_some_and(|a| a.key == key)
+            })
+            .or_else(|| {
+                library
+                    .catalog
+                    .assets
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, a)| {
+                        if a.key != key && library.titles[i] != key {
+                            return None;
+                        }
+                        let parent = library.model_index.parent(i)?;
+                        self.visible.contains(&parent).then_some(i)
+                    })
+            })
     }
 
     fn refresh_list(&mut self) {
@@ -601,6 +673,7 @@ impl Inspector {
                             .as_deref()
                             .is_none_or(|category| l.quest_category(i) == Some(category)))
                     && (self.group != Group::Images || self.picture_filter.matches(a))
+                    && (self.group != Group::Models || self.tree.includes(&l.model_index, i))
                     && (!self.text_keys_only
                         || self.group != Group::Texts
                         || a.data
@@ -611,6 +684,19 @@ impl Inspector {
                     && terms.iter().all(|term| l.search_text[i].contains(term)))
                 .then_some(i)
             }));
+        if self.group == Group::Models {
+            self.visible.sort_by_key(|&i| {
+                let a = &l.catalog.assets[i];
+                (
+                    (!self.tree.flat).then(|| l.model_index.order(i)),
+                    a.key.starts_with("0x"),
+                    l.titles[i].as_str(),
+                    a.key.as_str(),
+                )
+            });
+            self.tree
+                .rebuild(&l.model_index, &self.visible, !terms.is_empty());
+        }
         if self.group == Group::Images {
             let order = |i: usize| {
                 let a = &l.catalog.assets[i];
@@ -628,7 +714,42 @@ impl Inspector {
         self.scroll_offset = None;
     }
 
+    fn reveal(&mut self, i: usize) {
+        if self.group == Group::Models && !self.tree.flat {
+            if let Some(l) = &self.library {
+                self.scroll_offset = self.tree.reveal(
+                    &l.model_index,
+                    &self.visible,
+                    i,
+                    !self.query.trim().is_empty(),
+                );
+            }
+        } else {
+            self.scroll_offset = self
+                .visible
+                .iter()
+                .position(|&j| i == j)
+                .map(|pos| pos as f32 * ROW);
+        }
+    }
+
     fn select(&mut self, i: usize, remember: bool, ctx: &egui::Context) {
+        let owner = self.library.as_ref().and_then(|l| l.model_index.parent(i));
+        if owner.is_some()
+            && let Some(view) = &mut self.mesh
+            && view.features.select(i)
+        {
+            self.tab = Tab::Overview;
+            return;
+        }
+        self.requested_feature = owner.map(|_| i);
+        if owner.is_some() {
+            self.tab = Tab::Overview;
+        }
+        self.select_direct(owner.unwrap_or(i), remember, ctx);
+    }
+
+    fn select_direct(&mut self, i: usize, remember: bool, ctx: &egui::Context) {
         if self.selected == Some(i) {
             return;
         }
@@ -670,34 +791,29 @@ impl Inspector {
             ));
             return;
         }
-        if a.kind == K::Model && a.data.is_some() {
+        if Group::Models.matches(a) {
             let (tx, rx) = mpsc::channel();
             self.mesh_job = Some(rx);
-            let root = Path::new(l.paths.original.trim()).to_path_buf();
+            let (sets, mut choices) = model_clips::sources(l, a);
+            let (mut features, sources) = model_features::Features::collect(l, i);
+            let root = PathBuf::from(l.paths.original.trim());
             let data = a.data.clone();
-            let id = a.id.clone();
-            let name = a.name.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let loaded = data
+                let model = data
                     .as_ref()
-                    .and_then(|d| skysaga_inspector::bpc_mesh::load_model(&root, d))
-                    .map(|(mesh, texture)| {
-                        let (width, height, rgba) =
-                            skysaga_inspector::bpc_mesh::rasterize(&mesh, texture.as_ref());
-                        media_view::MeshView {
-                            name,
-                            width,
-                            height,
-                            rgba,
-                            triangles: mesh.indices.len() / 3,
-                        }
+                    .and_then(|d| {
+                        skysaga_inspector::bpc_mesh::load_assembly(&root, d, &sets, &sources)
+                    })
+                    .map(|(mut m, indices)| {
+                        features.loaded(indices, m.parts.len());
+                        model_clips::playable(&mut choices, &mut m);
+                        (m, choices, features)
                     });
-                if let Some(m) = loaded {
-                    let _ = tx.send((id, m));
-                }
+                let _ = tx.send(model);
                 ctx.request_repaint();
             });
+            return;
         }
         if loose_wav(a)
             && let Some(root) = l.paths.media_root(a.source.kind)
@@ -876,6 +992,9 @@ impl Inspector {
             self.group = group;
             self.refresh_list();
             if let Some(i) = self.visible.first().copied() {
+                if self.group == Group::Models {
+                    self.reveal(i);
+                }
                 self.select(i, true, ctx);
             } else {
                 self.selected = None;
@@ -890,10 +1009,9 @@ impl Inspector {
         {
             l.update_language(choice);
             self.refresh_list();
-            self.scroll_offset = self
-                .selected
-                .and_then(|i| self.visible.iter().position(|&j| i == j))
-                .map(|i| i as f32 * ROW);
+            if let Some(i) = self.selected {
+                self.reveal(i);
+            }
         }
     }
 
@@ -979,6 +1097,7 @@ impl Inspector {
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new("Bibliothek").size(21.0).strong());
+                let mut query_changed = false;
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 38.0).max(150.0);
                     let changed = ui
@@ -994,11 +1113,31 @@ impl Inspector {
                         .clicked()
                     {
                         self.query.clear();
-                        self.refresh_list();
+                        query_changed = true;
                     } else if changed {
-                        self.refresh_list();
+                        query_changed = true;
                     }
                 });
+                let filter_changed = self.group == Group::Models
+                    && self
+                        .library
+                        .as_ref()
+                        .is_some_and(|l| self.tree.menu(ui, &l.model_index));
+                if query_changed || filter_changed {
+                    self.tree.reset_search();
+                    self.refresh_list();
+                    if self.group == Group::Models {
+                        if !self.selected.is_some_and(|i| self.visible.contains(&i)) {
+                            next = self.visible.first().copied();
+                            category_changed = true;
+                        }
+                        if (self.query.trim().is_empty() || filter_changed)
+                            && let Some(i) = next.or(self.selected)
+                        {
+                            self.reveal(i);
+                        }
+                    }
+                }
                 if self.group == Group::Texts
                     && ui
                         .checkbox(&mut self.text_keys_only, "Nur bekannte Schlüssel")
@@ -1047,7 +1186,22 @@ impl Inspector {
                         next = self.visible.first().copied();
                     }
                 }
-                d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
+                ui.horizontal(|ui| {
+                    d::small(ui, format!("{} Treffer", self.visible.len()), d::MUTED);
+                    if self.group == Group::Models {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let before = self.tree.flat;
+                            ui.selectable_value(&mut self.tree.flat, true, "Liste");
+                            ui.selectable_value(&mut self.tree.flat, false, "Baum");
+                            if self.tree.flat != before {
+                                self.refresh_list();
+                                if let Some(i) = self.selected {
+                                    self.reveal(i);
+                                }
+                            }
+                        });
+                    }
+                });
                 ui.separator();
                 let reset = std::mem::take(&mut self.reset_scroll);
                 let scroll_offset = self.scroll_offset.take();
@@ -1076,32 +1230,56 @@ impl Inspector {
                     if reset || scroll_offset.is_some() {
                         area = area.vertical_scroll_offset(scroll_offset.unwrap_or(0.0));
                     }
-                    area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
-                        for row in rows {
-                            let i = self.visible[row];
-                            let asset = &l.catalog.assets[i];
-                            let thumb_index = if Group::Images.matches(asset) {
-                                Some(i)
-                            } else {
-                                l.item_icon(asset)
-                            };
-                            let thumb = thumb_index.and_then(|j| {
-                                let image = &l.catalog.assets[j];
-                                l.paths
-                                    .media_root(image.source.kind)
-                                    .and_then(|root| self.thumbnails.get(ctx, j, image, root))
-                            });
-                            if asset_row(ui, asset, &l.titles[i], self.selected == Some(i), thumb) {
-                                next = Some(i);
-                            }
+                    let mut draw = |ui: &mut egui::Ui, i: usize, indent: f32| {
+                        let asset = &l.catalog.assets[i];
+                        let thumb_index = if Group::Images.matches(asset) {
+                            Some(i)
+                        } else if asset.kind == K::Model {
+                            l.model_icons.get(&i).copied()
+                        } else {
+                            l.item_icon(asset)
+                        };
+                        let thumb = thumb_index.and_then(|j| {
+                            let image = &l.catalog.assets[j];
+                            l.paths
+                                .media_root(image.source.kind)
+                                .and_then(|root| self.thumbnails.get(ctx, j, image, root))
+                        });
+                        if asset_row(
+                            ui,
+                            asset,
+                            &l.titles[i],
+                            self.selected == Some(i),
+                            thumb,
+                            indent,
+                        ) {
+                            next = Some(i);
                         }
-                    });
+                    };
+                    if self.group == Group::Models && !self.tree.flat {
+                        self.tree.show(
+                            ui,
+                            area,
+                            l,
+                            &self.visible,
+                            !self.query.trim().is_empty(),
+                            draw,
+                        );
+                    } else {
+                        area.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
+                            for row in rows {
+                                draw(ui, self.visible[row], 0.);
+                            }
+                        });
+                    }
                 });
             });
         if let Some(i) = next {
             self.select(i, true, ctx);
         } else if category_changed {
             self.selected = None;
+            self.mesh_job = None;
+            self.mesh = None;
             self.picture_job = None;
             self.picture = None;
             self.audio = None;
@@ -1112,6 +1290,7 @@ impl Inspector {
     fn detail(&mut self, ctx: &egui::Context) {
         let mut back = false;
         let mut navigate = None;
+        let mut single = None;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(d::BASE).inner_margin(egui::Margin::symmetric(20, 14))).show(ctx, |ui| {
             let Some((l, index)) = self.library.as_ref().zip(self.selected) else {
                 ui.heading(if self.library.is_some() { "Keine Auswahl" } else { "Spielwelt durchsuchen" });
@@ -1135,6 +1314,30 @@ impl Inspector {
                 }
                 if !matches!(a.kind,K::Item|K::Resource) { d::small(ui, d::kind(a.kind).0, d::kind(a.kind).2); }
                 if a.source.kind!=SourceKind::ReferenceBundle { d::small(ui, d::source(a.source.kind), d::MUTED); }
+                if a.kind == K::Model {
+                    match l.model_names.get(&index) {
+                        Some(names) if names.len() > 1 => {
+                            d::dropdown(ui, &format!("Spielnamen ({})", names.len()), 148., 360., |ui, height| {
+                                egui::ScrollArea::vertical().max_height(height - 8.).show(ui, |ui| {
+                                    for name in names {
+                                        ui.add(egui::Label::new(name).wrap().selectable(true));
+                                    }
+                                });
+                            });
+                        }
+                        None => {
+                            ui.label(RichText::new("Technischer Name").color(d::MUTED).size(13.))
+                                .on_hover_text("In den geladenen Sprachdateien ist kein eigener Spielname zugeordnet.");
+                        }
+                        _ => {}
+                    }
+                }
+                if a.kind==K::Model && let Some(data)=&a.data && let Some(base)=data["base_model"].as_str() {
+                    let entity=data["entities"].as_array().filter(|v|v.len()==1).and_then(|v|v[0].as_str());
+                    let label=entity.map_or_else(||"Variante".to_owned(),|name|format!("Variante · {name}"));
+                    ui.add(egui::Label::new(RichText::new(label).color(d::MUTED).size(13.)).truncate())
+                        .on_hover_text(format!("Gemeinsames 3D-Modell · {base}"));
+                }
             });
             if a.kind == K::Quest {
                 ui.add_space(10.0);
@@ -1154,6 +1357,22 @@ impl Inspector {
                 }
                 ui.selectable_value(&mut self.tab, Tab::Source, "Quelle & JSON");
             }); ui.separator(); }
+            if self.tab==Tab::Overview && a.kind==K::Model {
+                if let Some(viewer)=&mut self.mesh {
+                    viewer.show(ui, l);
+                    single = viewer.features.open.take();
+                    return;
+                }
+                if self.mesh_job.is_some() {
+                    ui.horizontal(|ui|{
+                        ui.spinner();
+                        d::small(ui,"Geometrie und Texturen werden geladen …",d::MUTED);
+                    });
+                    return;
+                }
+                d::small(ui, self.preview_error.as_deref().unwrap_or("Keine 3D-Vorschau verfügbar."), d::AMBER);
+                return;
+            }
             let reset_detail = egui::Id::new("detail-generation");
             let reset = ui.data_mut(|data| {
                 let old = data.get_temp::<u64>(reset_detail);
@@ -1186,9 +1405,8 @@ impl Inspector {
                             None => None,
                         };
                         if let Some(audio) = &mut self.audio { audio.ui(ui); }
-                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) {
-                            let mesh = self.mesh.as_ref().filter(|m| m.0 == a.id).map(|m| &m.1);
-                            media_view::show(ui, a, mesh);
+                        else if matches!(a.kind, K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) {
+                            media_view::show(ui, a);
                         }
                         else if !item_view && l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
                             d::graph(ui, a);
@@ -1217,9 +1435,20 @@ impl Inspector {
             });
         });
         if back && let Some(i) = self.history.pop() {
+            if self.group == Group::Models {
+                self.reveal(i);
+            }
             self.select(i, false, ctx);
+        } else if let Some(i) = single {
+            self.requested_feature = None;
+            self.select_direct(i, true, ctx);
         } else if let Some(i) = navigate {
             self.select(i, true, ctx);
+            if self.group == Group::Models
+                && let Some(selected) = self.selected
+            {
+                self.reveal(selected);
+            }
         }
     }
 }
@@ -1230,12 +1459,16 @@ fn asset_row(
     title: &str,
     selected: bool,
     thumb: Option<&egui::TextureHandle>,
+    indent: f32,
 ) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::click());
+    let rect = egui::Rect::from_min_max(rect.min + vec2(indent, 0.), rect.max);
     let p = ui.painter_at(rect);
     let (name, token, accent) = if Group::Images.matches(a) {
         ("Bild", "P", d::MINT)
+    } else if has_mesh(a) {
+        ("Modell", "", d::MINT)
     } else if loose_wav(a) {
         ("WAV-Ton", "S", d::MINT)
     } else {
@@ -1269,7 +1502,7 @@ fn asset_row(
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-    } else if !plain_item {
+    } else if !plain_item && !token.is_empty() {
         d::tile(&p, tile, token, accent);
     }
     let available = (rect.width() - 63.0).max(1.0);
@@ -1283,6 +1516,8 @@ fn asset_row(
     );
     let sub = if plain_item {
         String::new()
+    } else if a.kind == K::Model {
+        a.key.clone()
     } else if a.kind == K::BpcTexture {
         match a
             .data
@@ -1435,6 +1670,9 @@ fn links<'a>(
                 }
                 for id in &r.target_ids {
                     if let Some(&i) = lib.by_id.get(id)
+                        && (lib.catalog.assets[i].kind != K::Model
+                            || lib.listed[i]
+                            || lib.model_index.parent(i).is_some())
                         && ui
                             .link(format!("Öffnen: {}", lib.titles[i]))
                             .on_hover_text(&r.pointer)
@@ -1463,9 +1701,16 @@ fn source_view(ui: &mut egui::Ui, a: &Asset, cache: &mut Option<String>) {
     if let Some(icon) = a
         .references
         .iter()
-        .find(|r| r.pointer == "/image/icon" && r.evidence.is_some())
+        .find(|r| r.pointer.starts_with("/image/") && r.evidence.is_some())
     {
+        use skysaga_inspector::ReferenceEvidence as E;
         let basis = match icon.evidence {
+            Some(E::ModelIconManifest) => "Modellname und Originalmanifest",
+            Some(E::ModelIconMaskPair) => "Modellname und passende Icon-Maske",
+            Some(E::ModelIconResourceId) => "Modellname, Original-ID und Format der Symbolreihe",
+            Some(E::ModelIconBase) => "Symbol des zugehörigen Grundmodells",
+            Some(E::CreatureSetIcon) => "Kreaturengruppe",
+            Some(E::NpcPortrait) => "NPC-Porträt",
             Some(skysaga_inspector::ReferenceEvidence::ItemIconResourceName) => "Ressourcenname",
             Some(skysaga_inspector::ReferenceEvidence::ItemIconModelManifest) => {
                 "Modellname und Originalmanifest"
@@ -1505,8 +1750,8 @@ fn source_view(ui: &mut egui::Ui, a: &Asset, cache: &mut Option<String>) {
 }
 
 impl eframe::App for Inspector {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.receive(ctx);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.receive(ctx, frame);
         self.thumbnails.collect(ctx);
         self.header(ctx);
         if self.library.is_some() {
@@ -1550,6 +1795,7 @@ fn main() -> eframe::Result {
         translations: arg(),
     };
     let opts = eframe::NativeOptions {
+        depth_buffer: 24,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1260.0, 820.0])
             .with_min_inner_size([880.0, 560.0]),
@@ -1625,7 +1871,7 @@ mod tests {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for caption in ["kurz".to_owned(), "Sehr langer Name / ".repeat(80)] {
                     let top = ui.next_widget_position().y;
-                    asset_row(ui, a, &caption, false, None);
+                    asset_row(ui, a, &caption, false, None, 0.);
                     assert_eq!(ui.next_widget_position().y - top, ROW);
                 }
             });

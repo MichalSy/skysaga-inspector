@@ -2232,6 +2232,7 @@ dependencies = [
 name = "skysaga-inspector"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "eframe",
  "flate2",
  "image",

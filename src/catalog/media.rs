@@ -30,6 +30,55 @@ pub(super) fn load(catalog: &mut Catalog, root: &Path) {
 
 // GeoData wird vom Tabellenadapter bereits geöffnet und geparst.
 pub(super) fn load_geo(catalog: &mut Catalog, origin: &Provenance, json: &mut Value) {
+    let mut anim_sets = HashMap::<String, Vec<Reference>>::new();
+    for (i, row) in json["ExportedEntityInfos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ROWS)
+        .enumerate()
+    {
+        if let (Some(model), Some(set)) = (
+            row.get("Mesh").and_then(text),
+            row.get("AnimSet").and_then(text),
+        ) {
+            let links = anim_sets.entry(model.to_owned()).or_default();
+            if links.len() < MAX_REFERENCES && !links.iter().any(|r| r.target_key == set) {
+                links.push(reference(
+                    origin,
+                    &format!("/ExportedEntityInfos/{i}/AnimSet"),
+                    Animation,
+                    set.into(),
+                ));
+            }
+        }
+    }
+    // Einige BPC-Actors tragen selbst die Clips. Der Export nennt dann
+    // den gleichen Schlüssel als Modell und als Animationssatz.
+    for (i, row) in json["ExportedAnimInfos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_ROWS)
+        .enumerate()
+    {
+        if let Some(key) = row.get("Name").and_then(text)
+            && row
+                .get("Anims")
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty())
+        {
+            let links = anim_sets.entry(key.to_owned()).or_default();
+            if links.len() < MAX_REFERENCES && !links.iter().any(|r| r.target_key == key) {
+                links.push(reference(
+                    origin,
+                    &format!("/ExportedAnimInfos/{i}/Name"),
+                    Animation,
+                    key.into(),
+                ));
+            }
+        }
+    }
     for (table, kind) in [
         ("ExportedMeshInfos", Model),
         ("ExportedAnimInfos", Animation),
@@ -50,6 +99,8 @@ pub(super) fn load_geo(catalog: &mut Catalog, origin: &Provenance, json: &mut Va
             };
             let references = if table == "AnimatedSequences" {
                 sequence_references(rows.catalog, &row_source, &row)
+            } else if kind == Model {
+                anim_sets.get(&name).cloned().unwrap_or_default()
             } else {
                 Vec::new()
             };

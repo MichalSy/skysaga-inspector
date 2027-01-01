@@ -477,7 +477,7 @@ fn clean_text(text: &str) -> String {
         .collect()
 }
 
-fn material_neutral_name(text: &str) -> String {
+pub fn material_neutral_name(text: &str) -> String {
     let text = clean_text(text)
         .replace("{primaryMaterialName}", "")
         .replace("{secondaryMaterialName}", "");

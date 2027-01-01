@@ -70,6 +70,12 @@ pub fn source(k: SourceKind) -> &'static str {
 }
 
 pub fn reference_label(r: &Reference) -> &'static str {
+    if r.pointer.starts_with("/features/") {
+        return "Feature";
+    }
+    if r.pointer.starts_with("/feature_of/") {
+        return "Hauptmodell";
+    }
     match r.pointer.rsplit('/').next().unwrap_or("") {
         "Next" | "NextChallengeInChain" => "Nächster Questschritt",
         "ChallengeToDisplayAwardsFrom" => "Belohnungen übernehmen von",
@@ -80,6 +86,9 @@ pub fn reference_label(r: &Reference) -> &'static str {
         "EntityBlueprint" => "Entitätsvorlage",
         "Resource" => "Gegenstand / Ressource",
         "icon" => "Icon",
+        "model_icon" => "Modell-Icon",
+        "creature_set_icon" => "Symbol der Kreaturengruppe",
+        "npc_portrait" => "NPC-Porträt",
         "Entity" => "Entität",
         _ => kind(r.target_kind).0,
     }
@@ -179,4 +188,36 @@ pub fn graph(ui: &mut egui::Ui, asset: &Asset) {
         egui::FontId::proportional(11.0),
         MUTED,
     );
+}
+
+/// Die Höhe eines Menüs richtet sich nach dem Platz im Fenster, unabhängig
+/// von der Höhe der Zeile, in der die Schaltfläche steht.
+pub(super) fn dropdown(
+    ui: &mut egui::Ui,
+    name: &str,
+    button_width: f32,
+    popup_width: f32,
+    content: impl FnOnce(&mut egui::Ui, f32),
+) -> (egui::Response, bool) {
+    let button = ui.add_sized(
+        [button_width, 32.],
+        egui::Button::new(name).right_text("⏷").truncate(),
+    );
+    let screen = ui.ctx().screen_rect();
+    let width = popup_width.min(screen.width() - 24.).max(80.);
+    let height = ((screen.bottom() - button.rect.bottom()).max(button.rect.top() - screen.top())
+        - 26.)
+        .clamp(90., 640.);
+    let open = egui::Popup::from_toggle_button_response(&button)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width)
+        .show(|ui| {
+            ui.set_width(width - 16.);
+            ui.set_max_height(height);
+            ui.spacing_mut().item_spacing.y = 3.;
+            content(ui, height);
+        })
+        .is_some();
+    (button, open)
 }

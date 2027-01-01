@@ -228,3 +228,164 @@ fn rejects_links_below_roots() {
     );
     assert_eq!(result.assets.len(), 2);
 }
+
+#[test]
+fn model_clips_preserve_sources_and_do_not_mix_similar_keys() {
+    let original = Fixture::new();
+    let reference = Fixture::new();
+    original.write("Client/version.txt", "36731");
+    reference.write(
+        GEO,
+        json!({
+            "ExportedMeshInfos": [{"Name":"o_demo"}, {"Name":"o_demo_A"}, {"Name":"o_empty"}],
+            "ExportedEntityInfos": [
+                {"Name":"demo", "Mesh":"o_demo", "AnimSet":"a_demo"},
+                {"Name":"demo_copy", "Mesh":"o_demo", "AnimSet":"a_demo"},
+                {"Name":"other", "Mesh":"o_demo", "AnimSet":"a_missing"}
+            ],
+            "ExportedAnimInfos": [
+                {"Name":"a_demo", "Anims":[{"Name":"wave","Clips":[{"Name":"one","Length":1.5}]}]},
+                {"Name":"o_demo_A", "Anims":[{"Name":"idle"}]},
+                {"Name":"o_empty","Anims":[]}
+            ]
+        })
+        .to_string(),
+    );
+    let catalog = build(&original.0, Some(&reference.0)).unwrap();
+    let links = |key: &str| {
+        &catalog
+            .assets
+            .iter()
+            .find(|a| a.kind == AssetKind::Model && a.key == key)
+            .unwrap()
+            .references
+    };
+    assert_eq!(links("o_demo").len(), 2);
+    let set = &links("o_demo")[0];
+    assert_eq!(set.status, ReferenceStatus::Resolved);
+    assert_eq!(set.target_key, "a_demo");
+    assert_eq!(
+        set.source.pointer.as_deref(),
+        Some("/ExportedEntityInfos/0/AnimSet")
+    );
+    assert_eq!(links("o_demo")[1].status, ReferenceStatus::Missing);
+    assert_eq!(links("o_demo_A").len(), 1);
+    assert_eq!(links("o_demo_A")[0].target_key, "o_demo_A");
+    assert!(links("o_empty").is_empty());
+}
+
+/// Kleines unkomprimiertes BPC mit einem texturierten Dreieck. Die
+/// IDs sind frei gewählt. Die Materialvariante liegt separat in .high.
+fn demo_mesh_bank() -> Vec<u8> {
+    fn put(dst: &mut [u8], i: usize, n: u32) {
+        dst[i..i + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    let mut actor = vec![0; 448];
+    actor[136..140].copy_from_slice(&[1, 0, 1, 1]);
+    for (offset, n) in [
+        (24, 240),
+        (240, 280),
+        (288, 400),
+        (320, 416),
+        (328, 3),
+        (400, 2),
+        (432, 5),
+    ] {
+        put(&mut actor, offset, n);
+    }
+    let mut vertices = vec![0; 136];
+    for (offset, n) in [(52, 3), (56, 136), (112, 20), (128, 4)] {
+        put(&mut vertices, offset, n);
+    }
+    for p in [
+        [0f32, 0., 0., 0., 0.],
+        [1., 0., 0., 1., 0.],
+        [0., 1., 0., 0., 1.],
+    ] {
+        vertices.extend(p.into_iter().flat_map(f32::to_le_bytes));
+    }
+    let mut indices = vec![0; 112];
+    for (offset, n) in [(64, 112), (104, 3), (108, 2)] {
+        put(&mut indices, offset, n);
+    }
+    indices.extend([0, 0, 1, 0, 2, 0]);
+    let mut format = vec![0; 80];
+    format[33] = 2;
+    format[42] = 3;
+    format[48] = 8;
+    format[61] = 12;
+    format[62] = 2;
+    format[68] = 8;
+    format[72] = 6;
+    let mut material = vec![0; 152];
+    material[32] = 112;
+    material[84] = 1;
+    material[112] = 6;
+    put(&mut material, 120, bpc_crc::crc32(b"diffusemap", 0));
+    let mut texture = vec![0; 124];
+    for offset in [84, 86, 88, 92, 94] {
+        texture[offset] = 1;
+    }
+    texture.extend([30, 20, 10, 255]);
+    let entries = [
+        (1, 1, actor),
+        (29, 2, vertices),
+        (30, 3, indices),
+        (23, 4, format),
+        (36, bpc_crc::crc64(b".high", 5), material),
+        (0, 6, texture),
+    ];
+    let mut pack = vec![0; 40 + 88 * entries.len()];
+    put(&mut pack, 0, 0xd4c54ef5);
+    pack[4] = 6;
+    pack[6] = 64;
+    put(&mut pack, 24, 40);
+    put(&mut pack, 32, 88 * entries.len() as u32);
+    put(&mut pack, 36, entries.len() as u32);
+    for (i, (kind, id, mut data)) in entries.into_iter().enumerate() {
+        let offset = pack.len() as u32;
+        let row = 40 + i * 88;
+        put(&mut pack, row, offset);
+        pack[row + 24..row + 32].copy_from_slice(&id.to_le_bytes());
+        put(&mut pack, row + 36, data.len() as u32);
+        pack[row + 68] = kind;
+        data[..8].copy_from_slice(&id.to_le_bytes());
+        data[17] = kind;
+        let size = data.len() as u32;
+        put(&mut data, 20, size);
+        pack.extend(data);
+    }
+    let total = pack.len() as u32;
+    put(&mut pack, 16, total);
+    pack
+}
+
+#[test]
+fn original_model_loads_live_and_rejects_stale_resources_and_paths() {
+    let root = Fixture::new();
+    let bank = "Client/Data/demo.bpc";
+    root.write("Client/version.txt", "36731");
+    let mut bytes = demo_mesh_bank();
+    root.write(bank, &bytes);
+    let catalog = build(&root.0, None).unwrap();
+    let model = catalog
+        .assets
+        .iter()
+        .find(|a| a.kind == AssetKind::Model)
+        .unwrap();
+    assert_eq!(
+        model.references[0].evidence,
+        Some(ReferenceEvidence::MeshTextureId)
+    );
+    let mut data = model.data.clone().unwrap();
+    let preview = bpc_mesh::load_model(&root.0, &data).unwrap();
+    assert_eq!(preview.parts[0].mesh.indices, [0, 1, 2]);
+    assert_eq!(preview.textures[0].rgba, [10, 20, 30, 255]);
+    // Bereits ausgewählte Indexzeile zeigt nach einem Dateitausch auf eine andere ID.
+    bytes[40 + 5 * 88 + 24] = 99;
+    root.write(bank, &bytes);
+    let preview = bpc_mesh::load_model(&root.0, &data).unwrap();
+    assert!(preview.parts[0].texture.is_none());
+    data["parts"][0]["vertex"]["path"] = json!("Client/../Client/Data/demo.bpc");
+    assert!(bpc_mesh::load_model(&root.0, &data).is_none());
+}

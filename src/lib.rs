@@ -1,8 +1,13 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
 pub mod bpc;
+pub mod bpc_clips;
 pub mod bpc_crc;
+mod bpc_material;
 pub mod bpc_mesh;
+pub mod bpc_motion;
+mod bpc_skin;
 pub mod bpc_texture;
+pub mod bpc_tracks;
 pub mod bpc_ui;
 mod catalog;
 pub mod original_locale;
@@ -111,12 +116,25 @@ pub enum ReferenceStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceEvidence {
+    ModelComponent,
+    CreatureAttachment,
+    CreatureBody,
+    CreatureMount,
+    CreatureType,
+    CreatureSetIcon,
+    CreatureActorIcon,
+    NpcPortrait,
+    ModelIconManifest,
+    ModelIconMaskPair,
+    ModelIconBase,
+    ModelIconResourceId,
     ItemIconResourceName,
     ItemIconModelManifest,
     ItemIconModelMaskPair,
     ItemIconWeaponManifest,
     UiTextureIdValueMatch,
     MeshTextureId,
+    MeshTextureName,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
