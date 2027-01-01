@@ -664,7 +664,8 @@ impl Inspector {
                     .as_ref()
                     .and_then(|d| skysaga_inspector::bpc_mesh::load_model(&root, d))
                     .map(|(mesh, texture)| {
-                        let (width, height, rgba) = media_view::rasterize(&mesh, texture.as_ref());
+                        let (width, height, rgba) =
+                            skysaga_inspector::bpc_mesh::rasterize(&mesh, texture.as_ref());
                         media_view::MeshView {
                             name,
                             width,

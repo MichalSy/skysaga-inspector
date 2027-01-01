@@ -244,6 +244,7 @@ fn manifest_name(names: &[u8], offset: i32) -> Option<&str> {
 }
 
 fn inventory_bpc_meshes(catalog: &mut Catalog, original: &Path) {
+    const DIFFUSE_MAP: u32 = 2853631434;
     let mut textures = HashMap::<u64, Option<usize>>::new();
     for (i, asset) in catalog
         .assets
@@ -393,7 +394,7 @@ fn inventory_bpc_meshes(catalog: &mut Catalog, original: &Path) {
             };
             let mut texture_files = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            for w in (0..payload.len().saturating_sub(8)).step_by(4) {
+            'outer: for w in (0..payload.len().saturating_sub(8)).step_by(4) {
                 let Ok(bytes) = payload[w..w + 8].try_into() else {
                     break;
                 };
@@ -401,15 +402,35 @@ fn inventory_bpc_meshes(catalog: &mut Catalog, original: &Path) {
                 if !seen.insert(id) {
                     continue;
                 }
-                let Some((tpath, trow, _)) = locations.get(&id).cloned() else {
+                let Some((_mpath0, _mrow0, kind)) = locations.get(&id).cloned() else {
                     continue;
                 };
-                let Some(Some(asset_i)) = textures.get(&id).copied() else {
+                if kind != 36 {
+                    continue;
+                }
+                let Some((mpath, mrow, _)) = locations.get(&id).cloned() else {
                     continue;
                 };
-                texture_files.push((tpath, trow, id, asset_i));
-                if texture_files.len() >= 4 {
-                    break;
+                let Some(apayload) = read_from(&mut cache, &bank_index, &mpath, mrow) else {
+                    continue;
+                };
+                let Some((_, sets)) = bpc_mesh::parse_material_appearance(&apayload) else {
+                    continue;
+                };
+                for (hash, set_kind) in sets {
+                    if set_kind != DIFFUSE_MAP {
+                        continue;
+                    }
+                    let Some((tpath, trow, _)) = locations.get(&hash).cloned() else {
+                        continue;
+                    };
+                    let Some(Some(asset_i)) = textures.get(&hash).copied() else {
+                        continue;
+                    };
+                    texture_files.push((tpath, trow, hash, asset_i));
+                    if texture_files.len() >= 4 {
+                        break 'outer;
+                    }
                 }
             }
             parsed.push((
