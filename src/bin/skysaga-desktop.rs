@@ -407,6 +407,7 @@ enum PictureOrigin {
 }
 type ImageResult = Result<Option<(preview::Preview, PictureOrigin)>, String>;
 type ImageJob = Receiver<ImageResult>;
+type MeshLoad = (String, media_view::MeshView);
 
 #[derive(Default)]
 struct Inspector {
@@ -416,6 +417,8 @@ struct Inspector {
     load_error: Option<String>,
     picture_job: Option<ImageJob>,
     picture: Option<Picture>,
+    mesh_job: Option<Receiver<MeshLoad>>,
+    mesh: Option<MeshLoad>,
     picture_filter: image_library::Filter,
     thumbnails: image_library::Thumbnails,
     audio: Option<audio::AudioViewer>,
@@ -551,6 +554,17 @@ impl Inspector {
                 }
             }
         }
+        if let Some(rx) = &self.mesh_job {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            if let Some(result) = result {
+                self.mesh_job = None;
+                self.mesh = Some(result);
+            }
+        }
     }
 
     fn refresh_list(&mut self) {
@@ -614,6 +628,8 @@ impl Inspector {
         self.original_text = None;
         self.preview_error = None;
         self.picture_job = None;
+        self.mesh = None;
+        self.mesh_job = None;
         let Some(l) = &self.library else { return };
         let a = &l.catalog.assets[i];
         if a.kind == K::TextEntry {
@@ -634,6 +650,34 @@ impl Inspector {
                 row,
             ));
             return;
+        }
+        if a.kind == K::Model && a.data.is_some() {
+            let (tx, rx) = mpsc::channel();
+            self.mesh_job = Some(rx);
+            let root = Path::new(l.paths.original.trim()).to_path_buf();
+            let data = a.data.clone();
+            let id = a.id.clone();
+            let name = a.name.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let loaded = data
+                    .as_ref()
+                    .and_then(|d| skysaga_inspector::bpc_mesh::load_model(&root, d))
+                    .map(|(mesh, texture)| {
+                        let (width, height, rgba) = media_view::rasterize(&mesh, texture.as_ref());
+                        media_view::MeshView {
+                            name,
+                            width,
+                            height,
+                            rgba,
+                            triangles: mesh.indices.len() / 3,
+                        }
+                    });
+                if let Some(m) = loaded {
+                    let _ = tx.send((id, m));
+                }
+                ctx.request_repaint();
+            });
         }
         if loose_wav(a)
             && let Some(root) = l.paths.media_root(a.source.kind)
@@ -1122,7 +1166,10 @@ impl Inspector {
                             None => None,
                         };
                         if let Some(audio) = &mut self.audio { audio.ui(ui); }
-                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) { media_view::show(ui,a); }
+                        else if matches!(a.kind, K::Model | K::Animation | K::UiStyle | K::UiLayout | K::AudioBank | K::AudioEvent) {
+                            let mesh = self.mesh.as_ref().filter(|m| m.0 == a.id).map(|m| &m.1);
+                            media_view::show(ui, a, mesh);
+                        }
                         else if !item_view && l.content[index].is_none() && self.picture.is_none() && a.data.is_some() && a.kind!=K::BpcTexture {
                             d::graph(ui, a);
                             d::small(ui, "Kein Originalbild verknüpft. Die Grafik zeigt Beziehungen aus den eingelesenen Daten.", d::MUTED);

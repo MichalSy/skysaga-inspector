@@ -1,5 +1,7 @@
 //! Lesender Katalog für getrennte Original- und Referenzquellen.
 pub mod bpc;
+pub mod bpc_crc;
+pub mod bpc_mesh;
 pub mod bpc_texture;
 pub mod bpc_ui;
 mod catalog;
@@ -114,6 +116,7 @@ pub enum ReferenceEvidence {
     ItemIconModelMaskPair,
     ItemIconWeaponManifest,
     UiTextureIdValueMatch,
+    MeshTextureId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
