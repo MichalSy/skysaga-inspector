@@ -431,6 +431,7 @@ struct Inspector {
     tab: Tab,
     visible: Vec<usize>,
     selected: Option<usize>,
+    preselect: Option<String>,
     history: Vec<usize>,
     reset_scroll: bool,
     scroll_offset: Option<f32>,
@@ -504,10 +505,19 @@ impl Inspector {
                         self.picture_job = None;
                         self.history.clear();
                         self.refresh_list();
+                        if self.selected.is_none()
+                            && self.preselect.is_some()
+                            && self.preselect_index().is_none()
+                            && self.group != Group::Models
+                        {
+                            self.group = Group::Models;
+                            self.refresh_list();
+                        }
                         let choice = old
                             .as_ref()
                             .and_then(|id| self.library.as_ref()?.by_id.get(id))
                             .copied()
+                            .or_else(|| self.preselect_index())
                             .or_else(|| self.library.as_ref().and_then(|l| self.visible.iter().copied().find(|&i| {
                                 matches!(&l.content[i],Some(Content::Quest(q)) if q.objective.is_some() && q.rewards.iter().any(|r|r.kind==K::Item && r.target_id.is_some()))
                             })))
@@ -565,6 +575,15 @@ impl Inspector {
                 self.mesh = Some(result);
             }
         }
+    }
+
+    fn preselect_index(&self) -> Option<usize> {
+        let key = self.preselect.as_deref()?;
+        let library = self.library.as_ref()?;
+        self.visible.iter().copied().find(|&i| {
+            library.titles.get(i).is_some_and(|t| t == key)
+                || library.catalog.assets.get(i).is_some_and(|a| a.key == key)
+        })
     }
 
     fn refresh_list(&mut self) {
@@ -1542,6 +1561,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             d::theme(&cc.egui_ctx);
             let mut app = Inspector {
+                preselect: std::env::var("SKYSAGA_SELECT")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
                 paths,
                 ..Default::default()
             };
