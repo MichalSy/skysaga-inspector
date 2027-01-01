@@ -11,7 +11,7 @@ cargo run --locked -- bpc-levels "game-data/SkySaga Alpha V10 b36731" > target/l
 SKYSAGA_TEST_ORIGINAL="game-data/SkySaga Alpha V10 b36731" cargo test --locked --test original_levels -- --ignored --nocapture
 ```
 
-Der [Rust-Leser](../src/catalog/levels/mod.rs) akzeptiert auch den Ordner `Client`. Er prüft die erste Zeile von `Client/version.txt`, öffnet die 16 Indizes und lädt nur ausgewählte Einträge der Typen 10 und 39. Er arbeitet ohne Referenzordner und verändert den normalen Katalogstart nicht. Der [optionale Test](../tests/original_levels.rs) lädt zusätzlich die referenzierten Farbtexturen und Icons. Die JSON-Ausgabe mit Originaldaten bleibt lokal.
+Der [Rust-Leser](../src/catalog/levels/mod.rs) akzeptiert auch den Ordner `Client`. Er prüft die erste Zeile von `Client/version.txt`, öffnet die 16 Indizes und liest ausgewählte Schemata, Sektoren und Materialien der Typen 10, 39 und 16. Bei möglichen Panoramen prüft er den Texturkopf von Typ 0. Er arbeitet ohne Referenzordner und verändert den normalen Katalogstart nicht. Der [optionale Test](../tests/original_levels.rs) dekodiert zusätzlich die verknüpften Oberflächen, Icons, Panoramen, Himmelstexturen und Farbtabellen. Die JSON-Ausgabe mit Originaldaten bleibt lokal.
 
 Für eine einzelne Frage genügt zum Beispiel diese Abfrage in Python. Sie zeigt die Regeln für Gras mit den nach Biomen getrennten Aktionen.
 
@@ -27,6 +27,27 @@ for group in report["scatter"]["m_initialPlacement"]:
 ```
 
 Alle folgenden Bankangaben beziehen sich auf `game-data/SkySaga Alpha V10 b36731/Client/Data/ResBank_NNNN.bpc`. Zum Beispiel bedeutet `0015/6944` die nullbasierte Indexzeile 6944 in `ResBank_0015.bpc`. In JSON stehen diese Paare als Zahlen in `sources` und `rows`. Ein `offset` in den Weltdefinitionen zählt Bytes ab Beginn des dekomprimierten Eintrags `0001/3915`. Der [Containeraufbau](BPC-36731.md) ist separat beschrieben.
+
+## Begehbare Rekonstruktion im Level Explorer
+
+```sh
+SKYSAGA_SELECT=levels cargo run --release --locked --features desktop --bin skysaga-desktop -- "game-data/SkySaga Alpha V10 b36731"
+SKYSAGA_TEST_ORIGINAL="$PWD/game-data/SkySaga Alpha V10 b36731" cargo test --release --locked --features desktop --bin skysaga-desktop original_level -- --ignored
+```
+
+**Vorlage und Bauplan.** In `0001/3915` bei Byte 475169 verweist `m_teleporterCubemap` des Waldprofils auf `0001/352`. Die sechs Bilder zeigen die Umgebung aus einer festen Position. Sie liefern keine Tiefenwerte und keine Blöcke hinter den sichtbaren Flächen. Der [Bauplan](../src/bin/inspector/levels/world.rs) legt Gelände, Burg, Lager und Standorte von Hand fest. Für den Himmel verwendet die Vorschau Ausschnitte des Panoramas. Die Kamera bewegt sich in der aufgebauten Geometrie. Die [Bedienung](../README.md#level-explorer) umfasst Gehen, Fliegen und Sprünge zu einzelnen Figuren.
+
+**Blockform und Maßstab.** Bei `Voxel_Grass_Lime` in `0001/3915` ab Byte 691834 hat `m_placedProp` den Wert `0x00000000`. Eine Zuordnung zu einem allgemeinen Blockmodell ist hier offen. Der [Geometrieaufbau](../src/bin/inspector/levels/voxel.rs) verwendet daher das Modell `o_scen_CrumbleVoxel` aus `0013/5264` als Näherung. Er prüft 24 Punkte, 36 Indizes und sechs Seiten, verbindet gemeinsame Ecken und lässt verdeckte Seiten aus. Eine Rasterkante entspricht einer Modelleinheit. Die Figuren, Gegenstände und Flaggen behalten ihren Modellmaßstab.
+
+**Oberflächen.** Die Farbpaare A und B für `Voxel_Grass_Lime` stehen in `m_topColourMap` und `m_topColourMapB` bei `0000/2618` und `0000/2619`, seitlich bei `0000/2625` und `0000/2626`, unten bei `0000/3452` und `0000/3451`. Normalen und Glanz folgen den jeweiligen Verweisen derselben Definition. Alle 417 geprüften Karten der 136 Voxel mit `m_addTexturesToAtlas` haben paarweise identische 16 Pixel breite Streifen an gegenüberliegenden Rändern. Nach der Prüfung nutzt die Vorschau für die Wiederholung den Bildkern mit acht Pixeln Abstand zu jeder Kante. Die Einzelansicht zeigt die volle Textur.
+
+**Kanten und Übergänge.** Über `ChunkSpawner.m_solidVoxelMaterial` führt die Variante `.ultra` zu `0001/1615`. Der [Materialleser](../src/catalog/levels/chunk.rs) findet dort `ambientOcclusionAtlas` in `0001/10494`, `edgeNormalAtlas` in `0001/10498`, `blendNoisemap` in `0001/10487` und `cEdgeHighlightRange` mit den Grenzen 25 und 30. Die [Zuordnung der Kacheln](../src/bin/inspector/levels/voxel_atlas.rs) ist aus dem Atlas und der Belegung der acht Nachbarfelder abgeleitet. Die Ausrichtung der Texturen und ihre Mischung orientieren sich an den statisch untersuchten Einträgen `0001/6141` und `0001/1687`.
+
+**Modelle und Bewegungen.** Der [Explorer](../src/bin/inspector/levels/source.rs) nutzt den vorhandenen Modellkatalog und die Bauteile, Befestigungspunkte und Animationssätze der Modellvorschau. `HUB_NPC_FabricShop`, `HUB_NPC_Explorer` und `Flag_A` liefern Vorlagen. Die Flagge `o_scst_flag_a` aus `0011/685` spielt `flag_active` ab. Auch Wolf und Skelett verwenden Originalbewegungen. Auswahl, Startorte und Laufweg des Wolfs sind Entscheidungen der Vorschau. Die [Pflanzenverteilung](../src/bin/inspector/levels/scatter.rs) liest die beiden Aktionen `PlaceFreely` und `PlaceClumpsFreely` aus `0015/6944`. Raster, Reihenfolge und Anzahl der Versuche sind angenähert.
+
+**Baumteile.** Das Manifest `0011/2807` nennt unter anderem `o_tree_base_A` und `o_tree_mid_Str`. Die zugehörigen Vertexpuffer in `0011/2332` und `0011/2146` enthalten Positionen, Normalen, Tangenten und UVs. Die Farbtextur `t_tree_Forest_c` liegt in `0011/2833`. Ein passender Originalindex für die Dreiecke ließ sich in den 16 Banken nicht bestätigen. Die [Oberflächen](../src/bin/inspector/levels/surface.rs) und die Anordnung der Teile sind rekonstruiert. Der Modellkatalog kennzeichnet diese Daten weiter als Punktwolken.
+
+**Materialwahl und Licht.** `SectorMaterials` in `0010/7865` enthält 563 Materialdefinitionen mit 261 verschiedenen Farbtabellen über `m_colourLUTTexture`. Für 485 der 1.029 direkten Mesh-Verknüpfungen ist `MaterialInfo` belegt. Bei neutralen oder unbelegten Plätzen wählt die [Vorschau](../src/bin/inspector/levels/palette.rs) passende Materialien aus dem Archiv. Das Tagesprofil `TOD_Forest_Default_Island_Day` in `0001/3915` ab Byte 241569 verweist auf `m_ambientLUT` in `0001/293`, `m_colourGradeLUTDay` in `0001/10532` und `Fog_Default_Settings`. Der Explorer wählt den hellsten Stützpunkt bei `m_timeOfDay = 0.47`. Sonnenrichtung, Schatten und Belichtung sind Annäherungen des eigenen Renderers.
 
 ## Originalbefund zu Vorlagen
 

@@ -1,4 +1,32 @@
 use super::*;
+
+#[test]
+fn materials_need_a_matching_instance_in_the_same_node() {
+    let mut index = Index::default();
+    index.schemas.insert(
+        key("MaterialInfo"),
+        Schema {
+            name: "MaterialInfo".into(),
+            version: 27,
+            fields: vec![("m_material1".into(), 18)],
+        },
+    );
+    register(&mut index.names, "Material_Demo");
+    let header = format!(
+        "0x00000007\r\n\"MaterialInfo\" 1\r\n0x00000002\r\n0x00000007\r\n0x0000001b 5 2 0x{:08x} 0x{:08x} 0 -1\r\n",
+        key("m_material1"),
+        key("Material_Demo")
+    );
+    let sample = |s: &str| material_info(&index, &format!("mesh\r\n{s}"));
+    assert_eq!(
+        sample(&header).unwrap()["m_material1"]["name"],
+        "Material_Demo"
+    );
+    assert!(sample(&format!("# --------\r\n{header}")).is_none());
+    assert!(sample(&format!("{header}{header}")).is_none());
+    assert!(sample(&header.replacen("0x00000007", "0x00000008", 1)).is_none());
+}
+
 #[test]
 fn schema_uses_checked_offsets_and_identifiers() {
     let name = "faGame_ScatterExample";

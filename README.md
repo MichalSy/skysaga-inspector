@@ -51,6 +51,22 @@ Die Spielinstallation liefert Geometrie, Farbtexturen, Sprachtabellen und Bewegu
 
 Der Rust-Leser öffnet BPC v6. Große Geometriepuffer und Bildpixel werden bei Bedarf gelesen. Der Viewer prüft die Bewegungen am geladenen Modell. Additive Clips ohne zugeordnete Grundpose bleiben ausgeblendet. Shader-Effekte und der Decoder für Originalsound bleiben offen. Die [Formatdokumentation](docs/BPC-36731.md) enthält Messwerte für Build 36731 und beschreibt die Grenzen der Zuordnung.
 
+### Level Explorer
+
+Im Reiter **Level Explorer** kannst du durch den Wald aus dem Burgpanorama gehen oder über die Zinnen fliegen. **Gehe zu** führt zum Tor, in den Wald, ins Lager und zu den animierten Figuren und Flaggen. **Pause** hält die Bewegungen an. Die Kamera lässt sich weiter bedienen.
+
+| Eingabe | Wirkung |
+| --- | --- |
+| Linke oder rechte Maustaste in der Welt halten | Zeiger ausblenden, in der Mitte halten und umsehen. Loslassen oder **Esc** gibt ihn frei. |
+| **W A S D** | Vorwärts, links, rückwärts, rechts |
+| **F** | Zwischen Gehen und Fliegen wechseln |
+| **Q / E** | Absteigen oder aufsteigen und dabei in den Flug wechseln |
+| **Umschalt** | Schneller bewegen |
+| Pfeiltasten und Mausrad | Blick drehen und zoomen |
+| **Pos1** oder **Startblick** | Zurück zur Lichtung |
+
+Die Markierung **Rekonstruktion** erklärt beim Darüberfahren die Herkunft der Szene. Der Inspektor lädt die Modelle, Texturen, Materialtabellen und Bewegungen aus den lokalen Originalarchiven. Der Bauplan ist dem Panorama nachempfunden. Die [Levelanalyse](docs/LEVELS-36731.md) trennt die belegten Daten von den Annahmen für Gelände, Blockform und Baumteile. Der Explorer braucht keinen Referenzordner und keinen laufenden Spielserver.
+
 ### Bauen und starten
 
 Voraussetzung: aktuelles Rust stable mit Cargo. Auf Windows wird die MSVC-Toolchain mit den Visual Studio Build Tools (Desktopentwicklung mit C++) empfohlen. Auf Linux benötigt die Desktop-Version die üblichen X11-/Wayland- und OpenGL-Bibliotheken; für Ubuntu stehen die Pakete im [CI-Workflow](.github/workflows/ci.yml). Die CLI benötigt keine Desktop-Bibliotheken.

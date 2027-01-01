@@ -4,7 +4,7 @@
 
 use crate::{
     bpc_crc::crc32,
-    bpc_mesh::{FormatEntry, TYPE_FLOAT, USAGE_NORMAL, USAGE_POSITION, VertexBuffer, attribute},
+    bpc_mesh::{FormatEntry, TYPE_FLOAT, USAGE_POSITION, VertexBuffer, attribute},
     bpc_tracks::{IDENTITY, Transform, compose, tracks},
 };
 use std::collections::HashMap;
@@ -175,10 +175,13 @@ impl Skin {
         vertices: &VertexBuffer,
         format: &[FormatEntry],
         indices: &[u32],
+        // Die Ruhepose enthält auch die geprüften Normalen des Vorpasses.
+        normals: &[[f32; 3]],
     ) -> Option<Self> {
         let count = vertices.count as usize;
         let stride = vertices.stride as usize;
         if !(3..=65535).contains(&count)
+            || (!normals.is_empty() && normals.len() != count)
             || stride < 24
             || count.checked_mul(stride)? != vertices.data.len()
         {
@@ -186,7 +189,6 @@ impl Skin {
         }
         let attr = |usage| format.iter().find(|e| e.stream == 0 && e.usage == usage);
         let position = attr(USAGE_POSITION)?;
-        let normal = attr(USAGE_NORMAL);
         let weights = attr(10)?;
         let palette_ids = attr(11)?;
         if [weights, palette_ids]
@@ -281,11 +283,7 @@ impl Skin {
             }
             rest.push(Vertex {
                 position: xyz(position)?,
-                normal: if let Some(n) = normal {
-                    xyz(n)?
-                } else {
-                    [0.; 3]
-                },
+                normal: normals.get(rest.len()).copied().unwrap_or_default(),
                 weights: w.map(|v| v / sum),
                 joints: ids,
             });
@@ -293,7 +291,7 @@ impl Skin {
         Some(Self {
             joints,
             vertices: rest,
-            has_normals: normal.is_some(),
+            has_normals: !normals.is_empty(),
         })
     }
 
@@ -421,7 +419,8 @@ mod tests {
             kind: TYPE_FLOAT,
             usage,
         });
-        Skin::with_indices(actor, target, &vertices, &format, indices)
+        let normals = vec![[1., 0., 0.]; indices.len()];
+        Skin::with_indices(actor, target, &vertices, &format, indices, &normals)
     }
 
     #[test]

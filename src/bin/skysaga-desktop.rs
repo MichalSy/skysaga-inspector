@@ -4,6 +4,8 @@ mod audio;
 mod design;
 #[path = "inspector/image_library.rs"]
 mod image_library;
+#[path = "inspector/levels/mod.rs"]
+mod levels;
 #[path = "inspector/media_view.rs"]
 mod media_view;
 #[path = "inspector/model_clips.rs"]
@@ -56,16 +58,18 @@ enum Group {
     Loot,
     Images,
     Models,
+    Levels,
     Interface,
     Sounds,
 }
 impl Group {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Quests,
         Self::Loot,
         Self::Texts,
         Self::Images,
         Self::Models,
+        Self::Levels,
         Self::Interface,
         Self::Sounds,
         Self::Entities,
@@ -80,6 +84,7 @@ impl Group {
             Self::Loot => "Items",
             Self::Images => "Bilder",
             Self::Models => "Modelle",
+            Self::Levels => "Level Explorer",
             Self::Interface => "UI",
             Self::Sounds => "Sounds",
         }
@@ -97,6 +102,7 @@ impl Group {
             Self::Loot => matches!(asset.kind, K::Item | K::Resource),
             Self::Images => image || asset.kind == K::BpcTexture,
             Self::Models => has_mesh(asset) && !is_points(asset),
+            Self::Levels => false,
             Self::Interface => matches!(asset.kind, K::UiStyle | K::UiLayout),
             Self::Sounds => wav || matches!(asset.kind, K::AudioBank | K::AudioEvent),
         }
@@ -461,6 +467,7 @@ struct Inspector {
     mesh_job: Option<Receiver<MeshLoad>>,
     requested_feature: Option<usize>,
     mesh: Option<model_view::Viewer>,
+    levels: levels::Viewer,
     picture_filter: image_library::Filter,
     thumbnails: image_library::Thumbnails,
     audio: Option<audio::AudioViewer>,
@@ -523,7 +530,10 @@ impl Inspector {
                         {
                             library.update_language(previous);
                         }
-                        if self.library.is_none() && library.counts[0] == 0 {
+                        if self.library.is_none()
+                            && library.counts[0] == 0
+                            && self.group != Group::Levels
+                        {
                             self.group = if library
                                 .catalog
                                 .assets
@@ -540,6 +550,8 @@ impl Inspector {
                             .and_then(|i| self.library.as_ref()?.catalog.assets.get(i))
                             .map(|a| a.id.clone());
                         self.tree.reset(&library.model_index);
+                        self.levels.release(ctx);
+                        self.levels = levels::Viewer::default();
                         self.library = Some(library);
                         self.mesh = None;
                         self.mesh_job = None;
@@ -555,6 +567,7 @@ impl Inspector {
                             && self.preselect.is_some()
                             && self.preselect_index().is_none()
                             && self.group != Group::Models
+                            && self.group != Group::Levels
                         {
                             self.group = Group::Models;
                             self.refresh_list();
@@ -901,7 +914,11 @@ impl Inspector {
                                     .min_size(vec2(0.0, 30.0));
                                 if ui
                                     .add(button)
-                                    .on_hover_text(format!("{} Einträge", counts[i]))
+                                    .on_hover_text(if group == Group::Levels {
+                                        "Wald mit Burg aus dem Panorama erkunden".to_owned()
+                                    } else {
+                                        format!("{} Einträge", counts[i])
+                                    })
                                     .clicked()
                                 {
                                     new_group = Some(group);
@@ -998,6 +1015,8 @@ impl Inspector {
                 self.select(i, true, ctx);
             } else {
                 self.selected = None;
+                self.mesh_job = None;
+                self.mesh = None;
                 self.picture_job = None;
                 self.picture = None;
                 self.audio = None;
@@ -1754,10 +1773,17 @@ impl eframe::App for Inspector {
         self.receive(ctx, frame);
         self.thumbnails.collect(ctx);
         self.header(ctx);
-        if self.library.is_some() {
-            self.list(ctx);
+        if self.group == Group::Levels
+            && let Some(library) = &self.library
+        {
+            self.levels.show(ctx, frame, library);
+        } else {
+            self.levels.release(ctx);
+            if self.library.is_some() {
+                self.list(ctx);
+            }
+            self.detail(ctx);
         }
-        self.detail(ctx);
         if self.settings_open {
             self.settings(ctx);
         }
@@ -1813,6 +1839,10 @@ fn main() -> eframe::Result {
                 paths,
                 ..Default::default()
             };
+            if app.preselect.as_deref() == Some("levels") {
+                app.group = Group::Levels;
+                app.preselect = None;
+            }
             if optional_path(&app.paths.original).is_some() {
                 app.load(&cc.egui_ctx);
             }

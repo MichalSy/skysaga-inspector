@@ -13,7 +13,7 @@ pub(super) struct Choice {
     pub duration: f32,
     pub pose_fit: Option<Fit>,
     rest: bool,
-    title: String,
+    pub(super) title: String,
     detail: String,
 }
 

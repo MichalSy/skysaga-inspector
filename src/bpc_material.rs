@@ -26,7 +26,11 @@ fn prepass(actor: &[u8], table: usize, n: usize, i: usize, range: &[u8]) -> Opti
     if lods == 0 || *actor.get(139)? < 2 {
         return None;
     }
-    let record = offset(actor.get(table..)?.get(lods * 8..)?)?;
+    // Starre Knoten haben einen Zeiger pro Pass. Direkte Netze haben
+    // einen pro Pass und LOD. Beide speichern den Bereich am Ende.
+    let stride = range.len();
+    let step = if stride == 16 { 8 } else { lods * 8 };
+    let record = offset(actor.get(table..)?.get(step..)?)?;
     let mesh = actor.get(record..)?.get(..76)?;
     if record < 140 || mesh[72..76] != (n as u32).to_le_bytes() {
         return None;
@@ -35,7 +39,10 @@ fn prepass(actor: &[u8], table: usize, n: usize, i: usize, range: &[u8]) -> Opti
     let draw = offset(&mesh[32..])?;
     if mat < 140
         || draw.checked_sub(mat)? != n * 88
-        || actor.get(draw..)?.get(i * 76 + 68..i * 76 + 76)? != range.get(68..76)?
+        || actor
+            .get(draw..)?
+            .get((i + 1) * stride - 8..(i + 1) * stride)?
+            != &range[stride - 8..]
     {
         return None;
     }
@@ -57,38 +64,60 @@ pub(crate) struct Face {
 // Typ 16. Die Parametertabelle nennt pro CRC32 das Register im Block
 // der Standardwerte. Das Raster 5×5 ist für diese beiden Parametergruppen
 // im zugehörigen Bildshader (Typ 18, Build 36731) belegt.
-pub(crate) fn face(data: &[u8]) -> Option<Face> {
-    let header = data.get(..80)?;
-    if header[17] != 16
-        || header[20..24] != (data.len() as u32).to_le_bytes()
-        || offset(&header[24..])? != HEADER
-        || header[32..36] != 3u32.to_le_bytes()
-        || offset(&header[64..])? != HEADER + 3 * ENTRY
-    {
-        return None;
+struct Parameters<'a> {
+    slots: &'a [[u8; 16]],
+    values: &'a [[u8; 16]],
+}
+
+impl<'a> Parameters<'a> {
+    fn first(data: &'a [u8], passes: u32) -> Option<Self> {
+        let header = data.get(..80)?;
+        let first = HEADER + passes as usize * ENTRY;
+        if header[17] != 16
+            || header[20..24] != (data.len() as u32).to_le_bytes()
+            || offset(&header[24..])? != HEADER
+            || header[32..36] != passes.to_le_bytes()
+            || offset(&header[64..])? != first
+        {
+            return None;
+        }
+        let pass = data.get(first..)?.get(..PASS)?;
+        let table = |pointer: usize, length: usize| {
+            let count = u32::from_le_bytes(pass[length..length + 4].try_into().ok()?) as usize;
+            let at = offset(&pass[pointer..])?;
+            if !(1..=256).contains(&count) || at < first + passes as usize * PASS {
+                return None;
+            }
+            Some(data.get(at..)?.get(..count * 16)?.as_chunks::<16>().0)
+        };
+        Some(Self {
+            slots: table(72, 168)?,
+            values: table(112, 120)?,
+        })
     }
-    let pass = data.get(HEADER + 3 * ENTRY..)?.get(..PASS)?;
-    let count = u32::from_le_bytes(pass[168..172].try_into().ok()?) as usize;
-    let registers = u32::from_le_bytes(pass[120..124].try_into().ok()?) as usize;
-    if !(1..=256).contains(&count) || !(1..=256).contains(&registers) {
-        return None;
-    }
-    let params = data
-        .get(offset(&pass[72..])?..)?
-        .get(..count * 16)?
-        .as_chunks::<16>()
-        .0;
-    let values = data
-        .get(offset(&pass[112..])?..)?
-        .get(..registers * 16)?
-        .as_chunks::<16>()
-        .0;
-    let parameter = |key: &[u8]| {
+
+    fn register(&self, key: &[u8]) -> Option<[f32; 4]> {
         let crc = crate::bpc_crc::crc32(key, 0).to_le_bytes();
-        let mut matches = params.iter().filter(|p| p[..4] == crc);
+        let mut matches = self.slots.iter().filter(|p| p[..4] == crc);
         let reg = u32::from_le_bytes(matches.next()?[8..12].try_into().ok()?) as usize;
-        let value = f32::from_le_bytes(values.get(reg)?[..4].try_into().ok()?);
-        (matches.next().is_none() && value.is_finite()).then_some(value)
+        let bytes = self.values.get(reg)?.as_chunks::<4>().0;
+        matches
+            .next()
+            .is_none()
+            .then(|| std::array::from_fn(|i| f32::from_le_bytes(bytes[i])))
+    }
+}
+
+pub(crate) fn edge_highlight_range(data: &[u8]) -> Option<[f32; 2]> {
+    let [near, far, ..] = Parameters::first(data, 2)?.register(b"cedgehighlightrange")?;
+    (near >= 0. && near < far && far.is_finite()).then_some([near, far])
+}
+
+pub(crate) fn face(data: &[u8]) -> Option<Face> {
+    let params = Parameters::first(data, 3)?;
+    let parameter = |key: &[u8]| {
+        let value = params.register(key)?[0];
+        value.is_finite().then_some(value)
     };
     let (kind, index) = match (
         parameter(b"mouthindex"),
@@ -162,11 +191,7 @@ pub(crate) fn sections(actor: &[u8], node: Option<usize>) -> Option<Vec<Section>
             count,
             seed: u64::from_le_bytes(mat[8..16].try_into().ok()?),
             appearance: u64::from_le_bytes(mat[16..24].try_into().ok()?),
-            prepass: if node.is_none() {
-                prepass(actor, table, n, i, range)
-            } else {
-                None
-            },
+            prepass: prepass(actor, table, n, i, range),
         });
     }
     (mesh[60..64] == cursor.to_le_bytes()).then_some(result)
@@ -219,6 +244,22 @@ pub fn textures(data: &[u8]) -> Option<Vec<(u64, u32)>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn edge_range_requires_two_ordered_distances_in_the_main_pass() {
+        let mut data = parameters(&[("cedgehighlightrange", 3.)]);
+        assert!(edge_highlight_range(&data).is_none());
+        data[32] = 2;
+        data[64] = 96;
+        data.copy_within(112..304, 96);
+        let far = 864 + 9 * 16 + 4;
+        data[far..far + 4].copy_from_slice(&7f32.to_le_bytes());
+        assert_eq!(edge_highlight_range(&data), Some([3., 7.]));
+        for invalid in [3f32, 1., f32::INFINITY, f32::NAN] {
+            data[far..far + 4].copy_from_slice(&invalid.to_le_bytes());
+            assert!(edge_highlight_range(&data).is_none());
+        }
+    }
+
     fn parameters(keys: &[(&str, f32)]) -> Vec<u8> {
         let mut a = vec![0; 1024];
         a[17] = 16;
@@ -267,6 +308,27 @@ mod tests {
             assert!(face(&bad).is_none());
         }
         assert!(face(&mouth[..1023]).is_none());
+    }
+
+    #[test]
+    fn node_prepass_follows_one_pointer_per_pass_and_checks_short_ranges() {
+        let mut a = actor(Some(256));
+        a.resize(1536, 0);
+        a[138] = 4;
+        a[139] = 4;
+        a[488..496].copy_from_slice(&1024u64.to_le_bytes());
+        a[1056..1064].copy_from_slice(&1328u64.to_le_bytes());
+        a[1064..1072].copy_from_slice(&1152u64.to_le_bytes());
+        a[1096] = 2;
+        a[1168] = 42;
+        a[1244] = 1;
+        a[1256] = 43;
+        a.copy_within(816..848, 1328);
+        let list = sections(&a, Some(256)).unwrap();
+        assert_eq!((list[0].prepass, list[1].prepass), (Some(42), Some(43)));
+        a[1328 + 14] = 0;
+        let list = sections(&a, Some(256)).unwrap();
+        assert_eq!((list[0].prepass, list[1].prepass), (None, Some(43)));
     }
 
     #[test]

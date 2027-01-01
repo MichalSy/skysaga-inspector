@@ -1,4 +1,5 @@
 //! Gezielte Abfrage der Originalbanken von Build 36731. Keine Referenztabellen.
+mod chunk;
 mod format;
 mod scatter;
 use super::{
@@ -6,7 +7,7 @@ use super::{
     model_entities::{mesh, quoted},
     read_limited, root,
 };
-use crate::{REFERENCE_BUILD, bpc::Archive};
+use crate::{REFERENCE_BUILD, bpc::Archive, bpc_texture};
 use format::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, path::Path};
@@ -98,6 +99,18 @@ fn decode(index: &Index, schema: &Schema, mut fields: Fields) -> Option<Value> {
         };
         result[field] = match (kind, values) {
             (18, [id, "0"]) => index.link(id)?,
+            (26, [n, ids @ ..])
+                if schema.name == "SkydomeData" && field == "m_skydomeTexturePalette" =>
+            {
+                if ids.len() > 32 || n.parse::<usize>().ok()? != ids.len() {
+                    return None;
+                }
+                let resources = ids
+                    .iter()
+                    .map(|id| index.resource(0, &id.to_ascii_lowercase()))
+                    .collect::<Option<Vec<_>>>()?;
+                Value::Array(resources)
+            }
             (28, _) if schema.name == "TimeOfDayData" && field == "m_timeOfDayParams" => {
                 samples(index, values)?
             }
@@ -151,6 +164,20 @@ fn node(doc: &str, pos: usize, voxel: bool) -> Option<&str> {
     quoted(prev.next()?)
 }
 
+// SkydomeData folgt der ersten Komponente. Die zweite Variante hat
+// dazwischen noch die Konfiguration. Beide Instanz-IDs prüfen.
+fn sky_owner(doc: &str, pos: usize) -> Option<&str> {
+    if doc[..=pos].lines().next_back()? != doc[pos + 1..].lines().nth(2)? {
+        return None;
+    }
+    let first = doc[..pos].rfind("\n\"ec_stock_prop_behaviour\" 1\r\n")?;
+    let gap = &doc[first + 1..pos];
+    if !matches!(gap.lines().count(), 64 | 81) || gap.contains("\nsector ") {
+        return None;
+    }
+    node(doc, first, false).filter(|s| s.to_ascii_lowercase().starts_with("skydome_"))
+}
+
 fn definitions(index: &Index, doc: &str, kind: &str, issues: &mut Vec<String>) -> Vec<Value> {
     let mut rows = Vec::new();
     for (pos, _) in doc.match_indices(&format!("\n\"{kind}\" 1\r\n")).take(1024) {
@@ -162,9 +189,20 @@ fn definitions(index: &Index, doc: &str, kind: &str, issues: &mut Vec<String>) -
             continue;
         };
         if kind != "BiomeDefinition" {
-            let Some(owner) = node(doc, pos, kind == "VoxelDefinition")
-                .filter(|n| kind != "VoxelDefinition" || n.starts_with("Voxel_"))
-            else {
+            let parent = if kind == "SkydomeData" {
+                sky_owner(doc, pos)
+            } else {
+                node(
+                    doc,
+                    pos,
+                    matches!(kind, "VoxelDefinition" | "MaterialBehaviour"),
+                )
+            };
+            let Some(owner) = parent.filter(|n| match kind {
+                "VoxelDefinition" => n.starts_with("Voxel_"),
+                "MaterialBehaviour" => n.starts_with("Material_"),
+                _ => true,
+            }) else {
                 issues.push(format!(
                     "{kind} ohne eindeutigen Besitzer bei Byte {}",
                     pos + 1
@@ -192,7 +230,21 @@ fn vector<const N: usize>(line: &str) -> Option<[f64; N]> {
     parts.next().is_none().then_some(values)
 }
 
-fn templates(index: &Index, doc: &str) -> Vec<Value> {
+// MaterialInfo ist ein Geschwisterbaustein des Meshs. Nur innerhalb
+// desselben Knotens suchen und die Instanz-ID des Bausteins prüfen.
+fn material_info(index: &Index, body: &str) -> Option<Value> {
+    let tail = &body[..body.floor_char_boundary(body.len().min(64 * 1024))];
+    let section = tail.split("\n# ---").next()?;
+    let mut headers = section.match_indices("\n\"MaterialInfo\" 1\r\n");
+    let (pos, _) = headers.next()?;
+    let info = &section[pos + 1..];
+    if headers.next().is_some() || section[..=pos].lines().next_back()? != info.lines().nth(2)? {
+        return None;
+    }
+    definition(index, "MaterialInfo", info)
+}
+
+fn scene_meshes(index: &Index, doc: &str) -> Vec<Value> {
     let mut rows = Vec::new();
     for (pos, _) in doc.match_indices("\n\"Entity Mesh\" 1\r\n").take(2048) {
         let Some(name) = node(doc, pos, false) else {
@@ -217,9 +269,10 @@ fn templates(index: &Index, doc: &str) -> Vec<Value> {
         };
         let mut fields = body.lines();
         fields.next();
-        if let Some((id, model, _)) = mesh(fields) {
+        if let Some((id, model, animation)) = mesh(fields) {
             rows.push(json!({
-                "node":name,"model":model,"actor":index.resource(1,&format!("0x{id:016x}")),
+                "node":name,"model":model,"animation_set":animation,"actor":index.resource(1,&format!("0x{id:016x}")),
+                "material_info":material_info(index,body),
                 "editor_transform":{"position":position,"scale":scale,"rotation":rotation},
                 "bounds_raw":[min,max],
             }));
@@ -263,11 +316,15 @@ const DOCUMENTS: &[(usize, usize, &str)] = &[
     (15, 6944, "SectorScatter"),
 ];
 const SCHEMAS: &[(usize, usize, &str)] = &[
+    (9, 304, "SkydomeData"),
     (1, 1263, "BiomeDefinition"),
     (1, 8746, "UIMiniMapManager"),
     (2, 231, "TimeOfDayParameters"),
+    (2, 249, "FogSettings"),
     (7, 1149, "TimeOfDayData"),
     (1, 8769, "VoxelDefinition"),
+    (1, 10462, "MaterialBehaviour"),
+    (1, 38, "MaterialInfo"),
     (1, 8742, "ChunkSpawner"),
 ];
 
@@ -302,6 +359,8 @@ pub fn read(original: &Path) -> io::Result<Value> {
     let mut docs = BTreeMap::new();
     let mut issues = Vec::new();
     let mut sources = json!({});
+    let mut cubemaps = Vec::new();
+    let mut material_doc = None;
     for bank in 0..16 {
         let path = dir.join(format!("ResBank_{bank:04}.bpc"));
         let mut pack = match Archive::open(&path) {
@@ -311,7 +370,25 @@ pub fn read(original: &Path) -> io::Result<Value> {
                 continue;
             }
         };
-        for entry in &pack.entries {
+        for row in 0..pack.entries.len() {
+            let entry = pack.entries[row];
+            // Nur die in diesem Build beobachtete Größe vorauswählen.
+            // Kopf, Ressourcen-ID und Mip-Ketten müssen ebenfalls passen.
+            if entry.kind() == 0
+                && entry.flags_known()
+                && entry.unpacked_size == 2_097_304
+                && cubemaps.len() < 64
+            {
+                let mut header = [0; 124];
+                if pack.read_prefix(row, &mut header).is_ok()
+                    && header[..8] == entry.resource_id.to_le_bytes()
+                    && bpc_texture::is_cubemap(&header, entry.unpacked_size)
+                {
+                    cubemaps.push(
+                        json!({"bank":bank,"row":row,"id":format!("0x{:016x}",entry.resource_id)}),
+                    );
+                }
+            }
             if matches!(entry.kind(), 0 | 1 | 16) && entry.flags_known() {
                 if index.resources.len() >= 100_000 {
                     return Err(io::Error::new(
@@ -358,6 +435,17 @@ pub fn read(original: &Path) -> io::Result<Value> {
                 issues.push(format!("Schema {name} in {b}/{r} ungültig"))
             }
         }
+        if bank == 10 {
+            material_doc = payload(7865, 39, 8 * 1024 * 1024)
+                .and_then(scene)
+                .filter(|s| sector(s, "SectorMaterials").is_some());
+            if let Some(materials) = &material_doc {
+                index.add_names(materials);
+                sources["SectorMaterials"] = json!([bank, 7865]);
+            } else {
+                issues.push("Materialdefinitionen in 10/7865 fehlen".into());
+            }
+        }
         for &(b, r, marker) in DOCUMENTS.iter().filter(|x| x.0 == bank) {
             if let Some(doc) = payload(r, 39, 16 * 1024 * 1024)
                 .and_then(scene)
@@ -379,14 +467,16 @@ pub fn read(original: &Path) -> io::Result<Value> {
             };
             let Some(name) = quoted(label) else { continue };
             let flag = template_flag(body);
-            let meshes = if flag == Some(true) {
-                templates(&index, body)
+            let (meshes, scenery) = if flag == Some(true) {
+                (scene_meshes(&index, body), Vec::new())
+            } else if name.starts_with("SectorSky") || name == "SectorEffects" {
+                (Vec::new(), scene_meshes(&index, body))
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             sectors.push(json!({
                 "bank":bank,"sector":name,"all_nodes_are_templates":flag,
-                "direct_meshes":meshes
+                "direct_meshes":meshes, "scenery":scenery
             }));
         }
     }
@@ -404,12 +494,22 @@ pub fn read(original: &Path) -> io::Result<Value> {
     }
     let voxels = definitions(&index, world, "VoxelDefinition", &mut issues);
     let environments = definitions(&index, world, "BiomeDefinition", &mut issues);
+    let materials = definitions(
+        &index,
+        material_doc.as_deref().unwrap_or_default(),
+        "MaterialBehaviour",
+        &mut issues,
+    );
+    let skies = definitions(&index, world, "SkydomeData", &mut issues);
+    let fog = definitions(&index, world, "FogSettings", &mut issues);
     let minimaps = definitions(&index, world, "UIMiniMapManager", &mut issues);
     let time = definitions(&index, world, "TimeOfDayData", &mut issues);
-    let chunks = definitions(&index, world, "ChunkSpawner", &mut issues);
+    let mut chunks = definitions(&index, world, "ChunkSpawner", &mut issues);
+    chunk::resolve(&index, &dir, &mut chunks);
     Ok(json!({
         "build":REFERENCE_BUILD,"sources":sources,"sectors":sectors,"voxels":voxels,
-        "environments":environments,"minimaps":minimaps,"time_of_day":time,
+        "environments":environments,"minimaps":minimaps,"time_of_day":time,"cubemaps":cubemaps,
+        "skydomes":skies,"materials":materials,"fog_settings":fog,
         "chunk_spawners":chunks,"scatter":scatter,"diagnostics":issues
     }))
 }

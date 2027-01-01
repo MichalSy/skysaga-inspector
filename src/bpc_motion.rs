@@ -101,7 +101,14 @@ impl Motion {
     ) {
         if node.is_none() {
             for set in self.sets.values_mut() {
-                set.skin = Skin::with_indices(&self.actor, &set.payload, vertices, format, indices);
+                set.skin = Skin::with_indices(
+                    &self.actor,
+                    &set.payload,
+                    vertices,
+                    format,
+                    indices,
+                    &rest.normals,
+                );
             }
         }
         self.frame.push(pose_mesh(&rest));
@@ -156,6 +163,7 @@ impl Motion {
                     vertices,
                     format,
                     &mesh.indices,
+                    &local.normals,
                 )?))
             }
         };

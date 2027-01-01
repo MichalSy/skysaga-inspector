@@ -2236,6 +2236,7 @@ dependencies = [
  "eframe",
  "flate2",
  "image",
+ "raw-window-handle",
  "rodio",
  "serde",
  "serde_json",

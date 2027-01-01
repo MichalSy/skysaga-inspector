@@ -8,10 +8,18 @@ use std::collections::HashSet;
 type Pack = bpc::Archive<std::io::BufReader<fs::File>>;
 type Location = (usize, usize);
 
+struct Appearance {
+    hash: u64,
+    material: Resource,
+    slot: &'static str,
+    cutout: bool,
+    material_mask: Option<Resource>,
+}
 struct Banks {
     packs: Vec<(String, Pack)>,
     locations: HashMap<(u8, u64), Option<Location>>,
     textures: HashMap<u64, usize>,
+    normal_formats: HashMap<Location, bool>,
 }
 
 pub(super) fn id(name: &str) -> u64 {
@@ -72,6 +80,7 @@ impl Banks {
             packs: Vec::new(),
             locations: HashMap::new(),
             textures: HashMap::new(),
+            normal_formats: HashMap::new(),
         };
         for (i, a) in catalog.assets.iter().enumerate() {
             if a.kind == AssetKind::BpcTexture
@@ -114,7 +123,7 @@ impl Banks {
         }
     }
 
-    fn colour(&mut self, m: mesh::ActorMesh) -> Option<(u64, Resource, &'static str, bool)> {
+    fn colour(&mut self, m: mesh::ActorMesh) -> Option<Appearance> {
         let (kind, seed) = if m.material_appearance != 0 {
             (36, m.material_appearance)
         } else {
@@ -162,7 +171,19 @@ impl Banks {
                     let cutout = kind == 36
                         && (data.get(100).is_some_and(|b| b & 0x20 != 0)
                             || matches!(data.get(101), Some(0xbf | 0xdf)));
-                    return Some((hash, self.resource(loc), slot, cutout));
+                    let mask_key = bpc_crc::crc32(b"materialmasksampler", 0);
+                    let material_mask = sets
+                        .iter()
+                        .find(|(_, key)| *key == mask_key)
+                        .and_then(|(id, _)| self.location(0, *id))
+                        .map(|loc| self.resource(loc));
+                    return Some(Appearance {
+                        hash,
+                        material: self.resource(loc),
+                        slot,
+                        cutout,
+                        material_mask,
+                    });
                 }
             }
         }
@@ -223,33 +244,64 @@ impl Banks {
         refs
     }
 
-    fn face(&mut self, seed: u64) -> Option<crate::bpc_material::Face> {
-        if seed == 0 {
+    fn material_payload(&mut self, kind: u8, hash: u64) -> Option<Vec<u8>> {
+        let (bank, row) = self.location(kind, hash)?;
+        let pack = &mut self.packs[bank].1;
+        let entry = pack.entries[row];
+        if entry.unpacked_size.max(entry.stored_size()) > 64 * 1024 {
             return None;
         }
-        let mut read = |kind, hash| {
-            let (bank, row) = self.location(kind, hash)?;
-            let pack = &mut self.packs[bank].1;
-            let entry = pack.entries[row];
-            if entry.unpacked_size.max(entry.stored_size()) > 64 * 1024 {
+        let bytes = pack.read_payload(row).ok()?;
+        // Typ 36 trägt die ID nur im Index. In allen 30.275 Payloads
+        // dieses Builds steht an der entsprechenden Stelle eine Null.
+        let header_id = if kind == 36 { 0 } else { hash };
+        (bytes.starts_with(&header_id.to_le_bytes()) && bytes.get(17) == Some(&kind))
+            .then_some(bytes)
+    }
+
+    fn prepass(&mut self, item: &mut Value, seed: u64, face: bool) {
+        if seed == 0 {
+            return;
+        }
+        let Some((id, slots)) = self
+            .material_payload(36, bpc_crc::crc64(b".high", seed))
+            .and_then(|a| mesh::parse_material_appearance(&a))
+        else {
+            return;
+        };
+        // Mehrere Pässe dürfen dieselbe Belegung wiederholen. Verschiedene
+        // IDs an demselben Sampler sind dagegen keine eindeutige Zuordnung.
+        let texture = |name| {
+            let key = bpc_crc::crc32(name, 0);
+            let mut ids = slots.iter().filter(|s| s.1 == key).map(|s| s.0);
+            let id = ids.next()?;
+            if id == 0 || !ids.all(|v| v == id) {
                 return None;
             }
-            pack.read_payload(row).ok()
+            Some(self.resource(self.location(0, id)?))
         };
-        let appearance = read(36, bpc_crc::crc64(b".high", seed))?;
-        let (id, _) = mesh::parse_material_appearance(&appearance)?;
-        let pass = read(16, id)?;
-        if !pass.starts_with(&id.to_le_bytes()) {
-            return None;
+        if let (Some(normal), Some(specular)) = (texture(b"normalmap"), texture(b"specularmap")) {
+            item["surface_maps"] = json!({"normal":normal,"specular":specular});
         }
-        crate::bpc_material::face(&pass)
+        if face
+            && let Some(data) = self.material_payload(16, id)
+            && let Some(f) = crate::bpc_material::face(&data)
+        {
+            item["face"] = json!(f);
+        }
     }
 
     fn materials(&mut self, actor: &[u8], mesh: mesh::ActorMesh) -> Option<Vec<Value>> {
         let sections = crate::bpc_material::sections(actor, mesh.node)?;
         let mut materials = Vec::with_capacity(sections.len());
         for section in sections {
-            let (hash, material, slot, cutout) = self.colour(mesh::ActorMesh {
+            let Appearance {
+                hash,
+                material,
+                slot,
+                cutout,
+                material_mask,
+            } = self.colour(mesh::ActorMesh {
                 material_seed: section.seed,
                 material_appearance: section.appearance,
                 ..mesh
@@ -259,8 +311,11 @@ impl Banks {
                 "start":section.start, "count":section.count,
                 "texture":texture, "material":material, "slot":slot, "cutout":cutout
             });
-            if let Some(face) = section.prepass.and_then(|id| self.face(id)) {
-                item["face"] = json!(face);
+            if let Some(mask) = material_mask {
+                item["material_mask"] = json!(mask);
+            }
+            if let Some(id) = section.prepass {
+                self.prepass(&mut item, id, mesh.node.is_none());
             }
             materials.push(item);
         }
@@ -274,24 +329,61 @@ impl Banks {
         name: &str,
         single: bool,
     ) -> Option<Value> {
-        let mut part = json!(self.part(mesh, name, single)?);
+        let mut part = json!(self.part(mesh, name, single, Some(actor))?);
         if let Some(materials) = self.materials(actor, mesh) {
             // Für die einfache Texturvorschau die größte Teilfläche verwenden.
             if let Some(main) = materials.iter().max_by_key(|s| s["count"].as_u64()) {
-                for key in ["texture", "material", "slot", "cutout"] {
+                for key in ["texture", "material", "slot", "cutout", "material_mask"] {
                     part[key] = main[key].clone();
                 }
             }
             part["materials"] = Value::Array(materials);
+        } else if let Some(pass) = mesh::lighting_mesh(actor, mesh) {
+            self.prepass(&mut part, pass.material_appearance, false);
         }
         Some(part)
     }
 
-    fn part(&mut self, m: mesh::ActorMesh, name: &str, single: bool) -> Option<PartSource> {
+    fn has_normals(&mut self, loc: Location) -> Option<bool> {
+        if let Some(&v) = self.normal_formats.get(&loc) {
+            return Some(v);
+        }
+        let pack = &mut self.packs[loc.0].1;
+        let entry = &pack.entries[loc.1];
+        if entry.unpacked_size.max(entry.stored_size()) > 64 * 1024 {
+            return None;
+        }
+        let format = mesh::parse_vertex_format(&pack.read_payload(loc.1).ok()?)?;
+        let value = format
+            .iter()
+            .any(|e| e.stream == 0 && e.usage == mesh::USAGE_NORMAL);
+        self.normal_formats.insert(loc, value);
+        Some(value)
+    }
+
+    fn normal_source(
+        &mut self,
+        actor: &[u8],
+        main: mesh::ActorMesh,
+        format: Location,
+    ) -> Option<mesh::NormalSource> {
+        let pass = mesh::lighting_mesh(actor, main)?;
+        if self.has_normals(format)? {
+            return None;
+        }
+        let (vertex, format, _) = self.vertex_layout(pass)?;
+        if !self.has_normals(format)? {
+            return None;
+        }
+        Some(mesh::NormalSource {
+            vertex: self.resource(vertex),
+            format: self.resource(format),
+            index: self.resource(self.location(30, pass.index_buffer)?),
+        })
+    }
+
+    fn vertex_layout(&mut self, m: mesh::ActorMesh) -> Option<(Location, Location, u32)> {
         let vertex = self.location(29, m.vertex_buffer)?;
-        let index = (m.index_buffer != 0)
-            .then(|| self.location(30, m.index_buffer))
-            .flatten();
         let mut head = [0; 136];
         self.packs[vertex.0]
             .1
@@ -301,10 +393,28 @@ impl Banks {
             return None;
         }
         let format = self.location(23, u64::from_le_bytes(head[128..].try_into().ok()?))?;
+        Some((
+            vertex,
+            format,
+            u32::from_le_bytes(head[52..56].try_into().ok()?),
+        ))
+    }
+
+    fn part(
+        &mut self,
+        m: mesh::ActorMesh,
+        name: &str,
+        single: bool,
+        actor: Option<&[u8]>,
+    ) -> Option<PartSource> {
+        let (vertex, format, count) = self.vertex_layout(m)?;
+        let index = (m.index_buffer != 0)
+            .then(|| self.location(30, m.index_buffer))
+            .flatten();
         // Bei einzelnen Figuren bestehen die einzigen Dreiecke aus winzigen
         // Markierungen an zwei weit auseinanderliegenden Gelenken.
         if single
-            && u32::from_le_bytes(head[52..56].try_into().ok()?) <= 6
+            && count <= 6
             && let Some(index) = index
         {
             let buffer =
@@ -323,13 +433,25 @@ impl Banks {
             vertex: self.resource(vertex),
             index: index.map(|loc| self.resource(loc)),
             format: self.resource(format),
+            normal_source: index
+                .and(actor)
+                .and_then(|a| self.normal_source(a, m, format)),
             cutout: false,
             transform: m.transform,
             material: None,
+            material_mask: None,
             texture: None,
             slot: None,
         };
-        if let Some((hash, material, slot, cutout)) = self.colour(m) {
+        if let Some(Appearance {
+            hash,
+            material,
+            slot,
+            cutout,
+            material_mask,
+        }) = self.colour(m)
+        {
+            source.material_mask = material_mask;
             source.cutout = cutout;
             source.material = Some(material);
             source.slot = Some(slot.to_owned());
@@ -583,7 +705,7 @@ pub(super) fn inventory(
             lod: 0,
             material: 0,
         };
-        let Some(part) = banks.part(point, &name, true) else {
+        let Some(part) = banks.part(point, &name, true, None) else {
             continue;
         };
         let origin = Provenance {

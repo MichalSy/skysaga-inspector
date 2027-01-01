@@ -21,7 +21,13 @@ pub(super) fn find(catalog: &Catalog, root: &Path) -> HashMap<String, Location> 
 }
 
 fn model_name(name: &str) -> Option<&str> {
-    let (base, suffix) = name.strip_suffix(".0.0.vtx")?.rsplit_once('_')?;
+    // Die zweite Variante der Baumteile hat dieselben Positionen und UVs,
+    // zusätzlich die für eine Oberflächenvorschau benötigten Normalen.
+    let stem = name.strip_suffix(".0.0.vtx").or_else(|| {
+        name.strip_suffix(".1.0.vtx")
+            .filter(|s| s.starts_with("o_tree_"))
+    })?;
+    let (base, suffix) = stem.rsplit_once('_')?;
     (base.starts_with("o_")
         && base.len() > 2
         && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -34,6 +40,7 @@ fn collect<R: Read + Seek>(banks: &mut [(&str, bpc::Archive<R>)]) -> HashMap<Str
     // Ein Manifest kann auch Namen von Puffern anderer Banken enthalten.
     // Es liefert nur Kandidaten. Entscheidend ist die ID des vollständigen Namens.
     let mut candidates = HashMap::new();
+    let mut normals = std::collections::HashSet::new();
     for (_, bank) in banks.iter_mut() {
         for row in 0..bank.entries.len() {
             let e = bank.entries[row];
@@ -61,8 +68,12 @@ fn collect<R: Read + Seek>(banks: &mut [(&str, bpc::Archive<R>)]) -> HashMap<Str
                 let Some(base) = model_name(name) else {
                     continue;
                 };
+                let id = crc64(name.to_ascii_lowercase().as_bytes(), 0);
+                if name.ends_with(".1.0.vtx") {
+                    normals.insert(id);
+                }
                 candidates
-                    .entry(crc64(name.to_ascii_lowercase().as_bytes(), 0))
+                    .entry(id)
                     .and_modify(|old: &mut Option<String>| {
                         if old.as_deref() != Some(base) {
                             *old = None;
@@ -74,6 +85,7 @@ fn collect<R: Read + Seek>(banks: &mut [(&str, bpc::Archive<R>)]) -> HashMap<Str
     }
 
     let mut matches = HashMap::new();
+    let mut lit = HashMap::new();
     for (path, bank) in banks {
         for row in 0..bank.entries.len() {
             let e = bank.entries[row];
@@ -109,10 +121,20 @@ fn collect<R: Read + Seek>(banks: &mut [(&str, bpc::Archive<R>)]) -> HashMap<Str
             {
                 continue;
             }
-            matches
+            let entries = if normals.contains(&e.resource_id) {
+                &mut lit
+            } else {
+                &mut matches
+            };
+            entries
                 .entry(base.clone())
                 .and_modify(|old| *old = None)
                 .or_insert_with(|| Some((path.to_string(), row, e.resource_id)));
+        }
+    }
+    for (key, value) in lit {
+        if value.is_some() {
+            matches.insert(key, value);
         }
     }
     matches
@@ -155,6 +177,24 @@ mod tests {
             p[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         p
+    }
+
+    #[test]
+    fn tree_keeps_plain_positions_if_the_variant_is_invalid() {
+        let names = b"o_tree_Demo_AABB1122.0.0.vtx\0o_tree_Demo_00001111.1.0.vtx\0";
+        let a = crc64(b"o_tree_demo_aabb1122.0.0.vtx", 0);
+        let b = crc64(b"o_tree_demo_00001111.1.0.vtx", 0);
+        for (size, want) in [(12, b), (1, a)] {
+            let got = collect(&mut [(
+                "a",
+                bank(&[
+                    (29, a, vertex(a, 12)),
+                    (29, b, vertex(b, size)),
+                    (42, 1, names.to_vec()),
+                ]),
+            )]);
+            assert_eq!(got["o_tree_Demo"].2, want);
+        }
     }
 
     #[test]
