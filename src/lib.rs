@@ -10,6 +10,7 @@ pub mod bpc_texture;
 pub mod bpc_tracks;
 pub mod bpc_ui;
 mod catalog;
+pub use catalog::levels;
 pub mod original_locale;
 pub mod quest_content;
 

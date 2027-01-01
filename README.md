@@ -72,6 +72,8 @@ cargo run --locked -- --original "game-data/SkySaga Alpha V10 b36731" --referenc
 cargo run --locked -- --original "game-data/SkySaga Alpha V10 b36731" --json
 ```
 
+Mit `cargo run --locked -- bpc-levels "game-data/SkySaga Alpha V10 b36731"` liest die CLI Voxeloberflächen, Umgebungen, Objektvorlagen und Platzierungsregeln direkt aus den Originalarchiven. Die [Levelanalyse](docs/LEVELS-36731.md) erklärt die JSON-Ausgabe und welche Teile einer Insel noch fehlen.
+
 Die Beispielpfade sind in einem frischen Checkout nicht vorhanden. Dieses Repository enthält nur den Inspektor, selbst erstellte Testdaten und Dokumentation, keine Spielinstallation und keine Referenzprojekte. JSON-Ausgaben mit eingelesenen Spielinhalten lokal behalten.
 
 Ohne Spielinstallation kannst du den Katalog mit der [synthetischen Demo](examples/demo/README.md) ausprobieren.

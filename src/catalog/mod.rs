@@ -2,6 +2,7 @@ use crate::*;
 use std::{collections::HashMap, fs, io::Read, path::PathBuf};
 
 mod creature_icons;
+pub mod levels;
 mod media;
 mod model_animations;
 mod model_characters;

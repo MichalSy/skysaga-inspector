@@ -7,7 +7,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "Nutzung: skysaga-inspector --original <PFAD> [--reference <PFAD>] [--json]";
+const HELP: &str = "Nutzung: skysaga-inspector --original <PFAD> [--reference <PFAD>] [--json]\n         skysaga-inspector bpc-levels <Originalordner>";
 
 #[derive(Default)]
 struct Options {
@@ -160,12 +160,12 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     if matches!(
         args.peek().and_then(|a| a.to_str()),
-        Some("bpc-index" | "bpc-text")
+        Some("bpc-index" | "bpc-text" | "bpc-levels")
     ) {
         let command = args.next().unwrap();
         let result = print_bpc(
             &mut io::BufWriter::new(io::stdout().lock()),
-            command == "bpc-text",
+            command.to_str().unwrap(),
             args,
         );
         return match result {
@@ -198,7 +198,7 @@ fn main() -> ExitCode {
 
 fn print_bpc(
     out: &mut impl Write,
-    text: bool,
+    command: &str,
     mut args: impl Iterator<Item = OsString>,
 ) -> io::Result<()> {
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
@@ -206,7 +206,7 @@ fn print_bpc(
         .next()
         .map(PathBuf::from)
         .ok_or_else(|| invalid("BPC-Pfad fehlt"))?;
-    let row = if text {
+    let row = if command == "bpc-text" {
         Some(
             args.next()
                 .and_then(|s| s.to_str()?.parse::<usize>().ok())
@@ -217,6 +217,12 @@ fn print_bpc(
     };
     if args.next().is_some() {
         return Err(invalid("Zu viele BPC-Argumente"));
+    }
+    if command == "bpc-levels" {
+        let report = skysaga_inspector::levels::read(&path)?;
+        serde_json::to_writer(&mut *out, &report)?;
+        writeln!(out)?;
+        return out.flush();
     }
     let mut archive = Archive::open(&path)?;
     let value = match row {
