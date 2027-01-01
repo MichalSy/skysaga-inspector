@@ -433,6 +433,27 @@ fn inventory_bpc_meshes(catalog: &mut Catalog, original: &Path) {
                     }
                 }
             }
+            if texture_files.is_empty() {
+                let rest = name.strip_prefix("o_").unwrap_or(name.as_str());
+                for cand in [format!("t_{rest}_c"), format!("t_{rest}")] {
+                    let key = cand.to_lowercase();
+                    let c32 = crate::bpc_crc::crc32(key.as_bytes(), 0) as u64;
+                    let c64 = crate::bpc_crc::crc64(key.as_bytes(), 0);
+                    for id in [c32, c64] {
+                        let Some((tpath, trow, _)) = locations.get(&id).cloned() else {
+                            continue;
+                        };
+                        let Some(Some(asset_i)) = textures.get(&id).copied() else {
+                            continue;
+                        };
+                        texture_files.push((tpath, trow, id, asset_i));
+                        break;
+                    }
+                    if !texture_files.is_empty() {
+                        break;
+                    }
+                }
+            }
             parsed.push((
                 name,
                 path.clone(),

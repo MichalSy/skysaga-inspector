@@ -350,12 +350,17 @@ pub fn load_model(
     let format = parse_vertex_format(&fpayload)?;
     let indices = parse_index_buffer(&ipayload)?;
     let mesh = build_mesh(&buffer, &format, &indices)?;
-    let texture = data
+    let first_tex = data
         .get("textures")
         .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .and_then(|first| loc(first, "path").and_then(|(path, row)| read(&path, row)))
-        .and_then(|payload| bpc_texture::decode(&payload).ok());
+        .and_then(|list| list.first());
+    let tex_payload = first_tex.and_then(|first| {
+        let path = first.get("path")?.as_str()?;
+        let row = first.get("row")?.as_u64()? as usize;
+        read(path, row)
+    });
+    let texture = tex_payload.and_then(|payload| bpc_texture::decode(&payload).ok());
+    let _ = &texture;
     Some((mesh, texture))
 }
 

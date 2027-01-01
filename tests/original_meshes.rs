@@ -41,6 +41,7 @@ fn meshes_load_with_geometry_and_optional_textures() {
         rendered > 100,
         "nur {rendered} Modelle mit sichtbarer Geometrie"
     );
+    assert!(with_tex > 100, "nur {with_tex} Modelle mit Textur");
     eprintln!(
         "Modelle mit Geometrie: {with_mesh}, davon mit Textur: {with_tex}, sichtbar gerendert: {rendered}"
     );
